@@ -26,7 +26,9 @@ CREATE TABLE IF NOT EXISTS accounts (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     name TEXT NOT NULL,
     initial_balance_cents INTEGER NOT NULL DEFAULT 0,
-    is_active INTEGER NOT NULL DEFAULT 1
+    is_active INTEGER NOT NULL DEFAULT 1,
+    is_credit_card INTEGER NOT NULL DEFAULT 0,
+    credit_card_due_date TEXT NULL
 );
 CREATE TABLE IF NOT EXISTS clients (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -53,6 +55,7 @@ CREATE TABLE IF NOT EXISTS planned_expenses (
     due_day INTEGER NULL,
     category TEXT NOT NULL DEFAULT '',
     mandatory INTEGER NOT NULL DEFAULT 1,
+    expire_unspent_month_end INTEGER NOT NULL DEFAULT 0,
     active INTEGER NOT NULL DEFAULT 1
 );
 CREATE TABLE IF NOT EXISTS planned_incomes (
@@ -60,6 +63,10 @@ CREATE TABLE IF NOT EXISTS planned_incomes (
     title TEXT NOT NULL,
     amount_cents INTEGER NOT NULL,
     due_date TEXT NOT NULL,
+    recurrence TEXT NOT NULL DEFAULT 'OneTime',
+    due_month INTEGER NULL,
+    due_day INTEGER NULL,
+    interval_months INTEGER NOT NULL DEFAULT 1,
     client_id INTEGER NULL REFERENCES clients(id),
     comment TEXT NOT NULL DEFAULT '',
     active INTEGER NOT NULL DEFAULT 1
@@ -76,6 +83,7 @@ CREATE TABLE IF NOT EXISTS transactions (
     planned_expense_id INTEGER NULL REFERENCES planned_expenses(id),
     planned_income_id INTEGER NULL REFERENCES planned_incomes(id),
     plan_period TEXT NULL,
+    credit_card_due_date TEXT NULL,
     category TEXT NOT NULL DEFAULT '',
     comment TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL
@@ -116,17 +124,34 @@ CREATE INDEX IF NOT EXISTS idx_tx_date ON transactions(occurred_at);
 CREATE INDEX IF NOT EXISTS idx_tx_client_inflow ON transactions(client_inflow_id);
 CREATE INDEX IF NOT EXISTS idx_tx_plan_expense ON transactions(planned_expense_id, plan_period);
 CREATE INDEX IF NOT EXISTS idx_tx_plan_income ON transactions(planned_income_id);
+CREATE INDEX IF NOT EXISTS idx_tx_plan_income_period ON transactions(planned_income_id, plan_period);
 CREATE INDEX IF NOT EXISTS idx_schedule_due ON client_inflow_schedule(due_date);
 ");
 
         // Additive migrations: the existing finance.db is kept in place and no user rows are deleted.
         EnsureColumn(db, "accounts", "is_default_income", "INTEGER NOT NULL DEFAULT 0");
         EnsureColumn(db, "accounts", "is_default_expense", "INTEGER NOT NULL DEFAULT 0");
+        EnsureColumn(db, "accounts", "is_credit_card", "INTEGER NOT NULL DEFAULT 0");
+        EnsureColumn(db, "accounts", "credit_card_due_date", "TEXT NULL");
+        EnsureColumn(db, "transactions", "credit_card_due_date", "TEXT NULL");
         EnsureColumn(db, "planned_incomes", "category", "TEXT NOT NULL DEFAULT ''");
         EnsureColumn(db, "planned_incomes", "creates_return_obligation", "INTEGER NOT NULL DEFAULT 0");
+        EnsureColumn(db, "planned_incomes", "recurrence", "TEXT NOT NULL DEFAULT 'OneTime'");
+        EnsureColumn(db, "planned_incomes", "due_month", "INTEGER NULL");
+        EnsureColumn(db, "planned_incomes", "due_day", "INTEGER NULL");
+        EnsureColumn(db, "planned_incomes", "interval_months", "INTEGER NOT NULL DEFAULT 1");
         EnsureColumn(db, "client_inflows", "override_due_date", "TEXT NULL");
         EnsureColumn(db, "clients", "is_loan", "INTEGER NOT NULL DEFAULT 0");
         EnsureColumn(db, "planned_expenses", "interval_months", "INTEGER NOT NULL DEFAULT 1");
+        EnsureColumn(db, "planned_expenses", "expire_unspent_month_end", "INTEGER NOT NULL DEFAULT 0");
+        // One-time recognition of the user's existing credit-card account by its current name.
+        // The account remains editable and can be renamed after this migration.
+        if (db.ExecuteScalar("SELECT value FROM app_settings WHERE key='credit_card_flag_migrated_v200';") == null)
+        {
+            db.ExecuteNonQuery("UPDATE accounts SET is_credit_card=1 WHERE name COLLATE NOCASE='Кредитка';");
+            db.ExecuteNonQuery("INSERT OR REPLACE INTO app_settings(key,value) VALUES('credit_card_flag_migrated_v200','1');");
+        }
+
         // One-time additive migration: infer the new loan flag for existing clients, but never
         // override a user's later manual choice on subsequent application starts.
         if (db.ExecuteScalar("SELECT value FROM app_settings WHERE key='client_is_loan_migrated_v18';") == null)
@@ -161,8 +186,8 @@ CREATE INDEX IF NOT EXISTS idx_schedule_due ON client_inflow_schedule(due_date);
     {
         using var db = Open();
         var rows = db.Query(activeOnly
-            ? "SELECT id, name, initial_balance_cents, is_active, is_default_income, is_default_expense FROM accounts WHERE is_active=1 ORDER BY name;"
-            : "SELECT id, name, initial_balance_cents, is_active, is_default_income, is_default_expense FROM accounts ORDER BY is_active DESC, name;");
+            ? "SELECT id,name,initial_balance_cents,is_active,is_default_income,is_default_expense,is_credit_card,credit_card_due_date FROM accounts WHERE is_active=1 ORDER BY name;"
+            : "SELECT id,name,initial_balance_cents,is_active,is_default_income,is_default_expense,is_credit_card,credit_card_due_date FROM accounts ORDER BY is_active DESC,name;");
         var list = new List<Account>();
         foreach (var row in rows)
         {
@@ -173,7 +198,9 @@ CREATE INDEX IF NOT EXISTS idx_schedule_due ON client_inflow_schedule(due_date);
                 InitialBalanceCents = L(row, "initial_balance_cents"),
                 IsActive = L(row, "is_active") != 0,
                 IsDefaultIncome = L(row, "is_default_income") != 0,
-                IsDefaultExpense = L(row, "is_default_expense") != 0
+                IsDefaultExpense = L(row, "is_default_expense") != 0,
+                IsCreditCard = L(row, "is_credit_card") != 0,
+                CreditCardDueDate = ParseDateNullable(row.TryGetValue("credit_card_due_date", out var cd) ? cd : null)
             };
             a.CurrentBalanceCents = GetAccountBalance(db, a.Id, a.InitialBalanceCents);
             list.Add(a);
@@ -196,15 +223,35 @@ CREATE INDEX IF NOT EXISTS idx_schedule_due ON client_inflow_schedule(due_date);
             long id;
             if (account.Id == 0)
             {
-                db.ExecuteNonQuery("INSERT INTO accounts(name, initial_balance_cents, is_active, is_default_income, is_default_expense) VALUES(?, ?, 1, ?, ?);",
-                    account.Name.Trim(), account.InitialBalanceCents, account.IsDefaultIncome, account.IsDefaultExpense);
+                if (!account.IsCreditCard) account.CreditCardDueDate = null;
+                if (account.IsCreditCard && account.InitialBalanceCents < 0 && !account.CreditCardDueDate.HasValue)
+                    throw new ArgumentException("Для кредитной карты с отрицательным начальным остатком укажите крайний срок погашения.");
+                db.ExecuteNonQuery(@"INSERT INTO accounts(name,initial_balance_cents,is_active,is_default_income,is_default_expense,is_credit_card,credit_card_due_date)
+VALUES(?,?,1,?,?,?,?);",
+                    account.Name.Trim(), account.InitialBalanceCents, account.IsDefaultIncome, account.IsDefaultExpense,
+                    account.IsCreditCard, account.CreditCardDueDate?.ToString("yyyy-MM-dd"));
                 id = db.LastInsertRowId;
             }
             else
             {
                 id = account.Id;
-                db.ExecuteNonQuery("UPDATE accounts SET name=?, initial_balance_cents=?, is_active=?, is_default_income=?, is_default_expense=? WHERE id=?;",
-                    account.Name.Trim(), account.InitialBalanceCents, account.IsActive, account.IsDefaultIncome, account.IsDefaultExpense, id);
+                var old = db.Query("SELECT initial_balance_cents,is_credit_card,credit_card_due_date FROM accounts WHERE id=?;", id).FirstOrDefault()
+                    ?? throw new ArgumentException("Счёт не найден.");
+                var oldInitial = L(old, "initial_balance_cents");
+                var oldIsCard = L(old, "is_credit_card") != 0;
+                var oldDue = ParseDateNullable(old.TryGetValue("credit_card_due_date", out var od) ? od : null);
+                var currentBalance = GetAccountBalance(db, id, oldInitial);
+                var newBalance = GetAccountBalance(db, id, account.InitialBalanceCents);
+                if (oldIsCard && currentBalance < 0 && !account.IsCreditCard)
+                    throw new InvalidOperationException("Нельзя отключить признак кредитной карты, пока по ней есть задолженность. Сначала погасите долг.");
+                if (oldIsCard && currentBalance < 0 && oldDue.HasValue && account.CreditCardDueDate?.Date != oldDue.Value.Date)
+                    throw new InvalidOperationException("Крайний срок погашения нельзя менять, пока задолженность по кредитке не погашена полностью.");
+                if (!account.IsCreditCard) account.CreditCardDueDate = null;
+                if (account.IsCreditCard && newBalance < 0 && !account.CreditCardDueDate.HasValue)
+                    throw new ArgumentException("Для непогашенной задолженности по кредитке укажите крайний срок оплаты.");
+                db.ExecuteNonQuery(@"UPDATE accounts SET name=?,initial_balance_cents=?,is_active=?,is_default_income=?,is_default_expense=?,is_credit_card=?,credit_card_due_date=? WHERE id=?;",
+                    account.Name.Trim(), account.InitialBalanceCents, account.IsActive, account.IsDefaultIncome, account.IsDefaultExpense,
+                    account.IsCreditCard, account.CreditCardDueDate?.ToString("yyyy-MM-dd"), id);
             }
             if (account.IsDefaultIncome) db.ExecuteNonQuery("UPDATE accounts SET is_default_income=0 WHERE id<>?;", id);
             if (account.IsDefaultExpense) db.ExecuteNonQuery("UPDATE accounts SET is_default_expense=0 WHERE id<>?;", id);
@@ -212,6 +259,7 @@ CREATE INDEX IF NOT EXISTS idx_schedule_due ON client_inflow_schedule(due_date);
                 db.ExecuteNonQuery("UPDATE accounts SET is_default_income=1 WHERE id=(SELECT id FROM accounts WHERE is_active=1 ORDER BY id LIMIT 1);");
             if (Convert.ToInt64(db.ExecuteScalar("SELECT COUNT(*) FROM accounts WHERE is_active=1 AND is_default_expense=1;") ?? 0L) == 0)
                 db.ExecuteNonQuery("UPDATE accounts SET is_default_expense=1 WHERE id=(SELECT id FROM accounts WHERE is_active=1 ORDER BY id LIMIT 1);");
+            if (account.IsCreditCard) RebuildCreditCardDueDate(db, id);
             db.Commit();
         }
         catch
@@ -221,10 +269,25 @@ CREATE INDEX IF NOT EXISTS idx_schedule_due ON client_inflow_schedule(due_date);
         }
     }
 
+    public CreditCardCycleInfo GetCreditCardCycleInfo(long accountId, long? excludeTransactionId = null)
+    {
+        using var db = Open();
+        var row = db.Query("SELECT initial_balance_cents,is_credit_card,credit_card_due_date FROM accounts WHERE id=?;", accountId).FirstOrDefault();
+        if (row == null) return new CreditCardCycleInfo();
+        var initial = L(row, "initial_balance_cents");
+        return new CreditCardCycleInfo
+        {
+            IsCreditCard = L(row, "is_credit_card") != 0,
+            CurrentBalanceCents = GetAccountBalance(db, accountId, initial),
+            BalanceWithoutTransactionCents = GetAccountBalance(db, accountId, initial, excludeTransactionId),
+            DueDate = ParseDateNullable(row.TryGetValue("credit_card_due_date", out var due) ? due : null)
+        };
+    }
+
     public void SetAccountActive(long id, bool active)
     {
         using var db = Open();
-        db.ExecuteNonQuery("UPDATE accounts SET is_active=?, is_default_income=CASE WHEN ?=0 THEN 0 ELSE is_default_income END, is_default_expense=CASE WHEN ?=0 THEN 0 ELSE is_default_expense END WHERE id=?;", active, active, active, id);
+        db.ExecuteNonQuery("UPDATE accounts SET is_active=?,is_default_income=CASE WHEN ?=0 THEN 0 ELSE is_default_income END,is_default_expense=CASE WHEN ?=0 THEN 0 ELSE is_default_expense END WHERE id=?;", active, active, active, id);
         if (active) return;
         if (Convert.ToInt64(db.ExecuteScalar("SELECT COUNT(*) FROM accounts WHERE is_active=1 AND is_default_income=1;") ?? 0L) == 0)
             db.ExecuteNonQuery("UPDATE accounts SET is_default_income=1 WHERE id=(SELECT id FROM accounts WHERE is_active=1 ORDER BY id LIMIT 1);");
@@ -232,20 +295,99 @@ CREATE INDEX IF NOT EXISTS idx_schedule_due ON client_inflow_schedule(due_date);
             db.ExecuteNonQuery("UPDATE accounts SET is_default_expense=1 WHERE id=(SELECT id FROM accounts WHERE is_active=1 ORDER BY id LIMIT 1);");
     }
 
-    private static long GetAccountBalance(WinSqliteConnection db, long accountId, long initial)
+    private static long GetAccountBalance(WinSqliteConnection db, long accountId, long initial, long? excludeTransactionId = null)
     {
         var incoming = Convert.ToInt64(db.ExecuteScalar(@"
 SELECT COALESCE(SUM(CASE
     WHEN account_id=? AND type IN ('Income','ClientIncome','Adjustment') THEN amount_cents
     WHEN to_account_id=? AND type='Transfer' THEN amount_cents
     ELSE 0 END),0)
-FROM transactions;", accountId, accountId) ?? 0L);
+FROM transactions WHERE (? IS NULL OR id<>?);", accountId, accountId, excludeTransactionId, excludeTransactionId) ?? 0L);
         var outgoing = Convert.ToInt64(db.ExecuteScalar(@"
 SELECT COALESCE(SUM(CASE
     WHEN account_id=? AND type IN ('Expense','ClientReturn','Transfer') THEN amount_cents
     ELSE 0 END),0)
-FROM transactions;", accountId) ?? 0L);
+FROM transactions WHERE (? IS NULL OR id<>?);", accountId, excludeTransactionId, excludeTransactionId) ?? 0L);
         return initial + incoming - outgoing;
+    }
+
+    private static DateTime? ResolveCreditCardExpenseDueDate(WinSqliteConnection db, long accountId, DateTime transactionDate, long amountCents,
+        DateTime? selectedDueDate, long? excludeTransactionId = null)
+    {
+        var row = db.Query("SELECT initial_balance_cents,is_credit_card,credit_card_due_date FROM accounts WHERE id=?;", accountId).FirstOrDefault();
+        if (row == null || L(row, "is_credit_card") == 0) return null;
+        var initial = L(row, "initial_balance_cents");
+        var current = GetAccountBalance(db, accountId, initial);
+        var beforeOperation = GetAccountBalance(db, accountId, initial, excludeTransactionId);
+        var activeDue = ParseDateNullable(row.TryGetValue("credit_card_due_date", out var d) ? d : null);
+        var cycleActive = current < 0 && activeDue.HasValue;
+        var debtAlreadyExists = beforeOperation < 0 || cycleActive;
+        var resulting = beforeOperation - amountCents;
+
+        if (debtAlreadyExists)
+        {
+            if (activeDue.HasValue)
+            {
+                if (selectedDueDate.HasValue && selectedDueDate.Value.Date != activeDue.Value.Date)
+                    throw new ArgumentException($"По этой кредитке уже действует беспроцентный период до {activeDue.Value:dd.MM.yyyy}. Новую дату можно задать только после полного погашения задолженности.");
+                return activeDue.Value.Date;
+            }
+            if (!selectedDueDate.HasValue)
+                throw new ArgumentException("По кредитке уже есть задолженность. Укажите дату её крайнего погашения.");
+            return selectedDueDate.Value.Date;
+        }
+
+        if (resulting < 0)
+        {
+            if (!selectedDueDate.HasValue)
+                throw new ArgumentException("Эта операция впервые создаёт задолженность по кредитке. Укажите последний день беспроцентного периода.");
+            if (selectedDueDate.Value.Date <= transactionDate.Date)
+                throw new ArgumentException("Дата крайнего погашения должна быть позже даты расходной операции.");
+            return selectedDueDate.Value.Date;
+        }
+        return null;
+    }
+
+    private static void RebuildCreditCardDueDate(WinSqliteConnection db, long accountId)
+    {
+        var account = db.Query("SELECT initial_balance_cents,is_credit_card,credit_card_due_date FROM accounts WHERE id=?;", accountId).FirstOrDefault();
+        if (account == null || L(account, "is_credit_card") == 0) return;
+        var balance = L(account, "initial_balance_cents");
+        var persistedDue = ParseDateNullable(account.TryGetValue("credit_card_due_date", out var existing) ? existing : null);
+        var due = balance < 0 ? persistedDue : null;
+        var transactions = db.Query(@"SELECT id,occurred_at,type,account_id,to_account_id,amount_cents,credit_card_due_date
+FROM transactions WHERE account_id=? OR to_account_id=? ORDER BY occurred_at,id;", accountId, accountId);
+        foreach (var tx in transactions)
+        {
+            var type = S(tx, "type");
+            var txAccount = LNullable(tx.TryGetValue("account_id", out var a) ? a : null);
+            var toAccount = LNullable(tx.TryGetValue("to_account_id", out var ta) ? ta : null);
+            var amount = L(tx, "amount_cents");
+            var delta = 0L;
+            if (txAccount == accountId)
+            {
+                if (type is "Income" or "ClientIncome" or "Adjustment") delta = amount;
+                else if (type is "Expense" or "ClientReturn" or "Transfer") delta = -amount;
+            }
+            else if (toAccount == accountId && type == "Transfer") delta = amount;
+            if (delta == 0) continue;
+
+            var before = balance;
+            balance = checked(balance + delta);
+            var txDue = ParseDateNullable(tx.TryGetValue("credit_card_due_date", out var tdd) ? tdd : null);
+            if (before < 0 && balance >= 0) due = null;
+            else if (before >= 0 && balance < 0) due = txDue;
+            else if (before < 0 && balance < 0 && !due.HasValue && txDue.HasValue) due = txDue;
+        }
+        if (balance >= 0) due = null;
+        else if (!due.HasValue && persistedDue.HasValue) due = persistedDue; // allows assigning a deadline to legacy debt
+        db.ExecuteNonQuery("UPDATE accounts SET credit_card_due_date=? WHERE id=?;", due?.ToString("yyyy-MM-dd"), accountId);
+    }
+
+    private static void RebuildCreditCardDueDatesForAccounts(WinSqliteConnection db, params long?[] accountIds)
+    {
+        foreach (var id in accountIds.Where(x => x.HasValue).Select(x => x!.Value).Distinct())
+            RebuildCreditCardDueDate(db, id);
     }
     #endregion
 
@@ -434,13 +576,13 @@ FROM transactions;", accountId) ?? 0L);
         var dueDate = p.DueDate?.Date.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
         if (p.Id == 0)
         {
-            db.ExecuteNonQuery(@"INSERT INTO planned_expenses(title,amount_cents,recurrence,due_date,due_month,due_day,interval_months,category,mandatory,active)
-VALUES(?,?,?,?,?,?,?,?,?,1);", p.Title.Trim(), p.AmountCents, p.Recurrence.ToString(), dueDate, p.DueMonth, p.DueDay, p.IntervalMonths, p.Category.Trim(), p.Mandatory);
+            db.ExecuteNonQuery(@"INSERT INTO planned_expenses(title,amount_cents,recurrence,due_date,due_month,due_day,interval_months,category,mandatory,expire_unspent_month_end,active)
+VALUES(?,?,?,?,?,?,?,?,?,?,1);", p.Title.Trim(), p.AmountCents, p.Recurrence.ToString(), dueDate, p.DueMonth, p.DueDay, p.IntervalMonths, p.Category.Trim(), p.Mandatory, p.ExpireUnspentAtMonthEnd);
         }
         else
         {
-            db.ExecuteNonQuery(@"UPDATE planned_expenses SET title=?,amount_cents=?,recurrence=?,due_date=?,due_month=?,due_day=?,interval_months=?,category=?,mandatory=?,active=? WHERE id=?;",
-                p.Title.Trim(), p.AmountCents, p.Recurrence.ToString(), dueDate, p.DueMonth, p.DueDay, p.IntervalMonths, p.Category.Trim(), p.Mandatory, p.Active, p.Id);
+            db.ExecuteNonQuery(@"UPDATE planned_expenses SET title=?,amount_cents=?,recurrence=?,due_date=?,due_month=?,due_day=?,interval_months=?,category=?,mandatory=?,expire_unspent_month_end=?,active=? WHERE id=?;",
+                p.Title.Trim(), p.AmountCents, p.Recurrence.ToString(), dueDate, p.DueMonth, p.DueDay, p.IntervalMonths, p.Category.Trim(), p.Mandatory, p.ExpireUnspentAtMonthEnd, p.Active, p.Id);
         }
     }
 
@@ -450,11 +592,17 @@ VALUES(?,?,?,?,?,?,?,?,?,1);", p.Title.Trim(), p.AmountCents, p.Recurrence.ToStr
         db.ExecuteNonQuery("UPDATE planned_expenses SET active=? WHERE id=?;", active, id);
     }
 
-    public List<ExpenseOccurrenceOption> GetExpenseOptionsForDate(DateTime date)
+    public List<ExpenseOccurrenceOption> GetExpenseOptionsForDate(DateTime date, bool includeCompleted = false)
     {
         using var db = Open();
         var plans = db.Query("SELECT * FROM planned_expenses WHERE active=1 ORDER BY title;").Select(ReadPlannedExpense).ToList();
-        return plans.Select(p => MakeOccurrence(db, p, date)).Where(x => x.RemainingCents > 0).ToList();
+        // Completed active plans can still receive an additional actual payment.
+        // Dashboard callers keep the previous open-only behavior by default.
+        return plans.Select(p => new { Plan = p, Occurrence = MakeOccurrence(db, p, date) })
+            .Where(x => !IsExpenseOccurrenceExpired(x.Plan, x.Occurrence, date))
+            .Where(x => includeCompleted || x.Occurrence.RemainingCents > 0)
+            .Select(x => x.Occurrence)
+            .ToList();
     }
 
     private static PlannedExpense ReadPlannedExpense(Dictionary<string, object?> row)
@@ -472,11 +620,13 @@ VALUES(?,?,?,?,?,?,?,?,?,1);", p.Title.Trim(), p.AmountCents, p.Recurrence.ToStr
             IntervalMonths = Math.Max(1, row.TryGetValue("interval_months", out var im) && im != null ? Convert.ToInt32(im) : 1),
             Category = S(row, "category"),
             Mandatory = L(row, "mandatory") != 0,
+            ExpireUnspentAtMonthEnd = L(row, "expire_unspent_month_end") != 0,
             Active = L(row, "active") != 0
         };
     }
 
-    private static ExpenseOccurrenceOption MakeOccurrence(WinSqliteConnection db, PlannedExpense p, DateTime basis, long? excludeTransactionId = null)
+    private static ExpenseOccurrenceOption MakeOccurrence(WinSqliteConnection db, PlannedExpense p, DateTime basis, long? excludeTransactionId = null,
+        IReadOnlyDictionary<(long PlanId, string PeriodKey), long>? paidByPeriod = null)
     {
         string key;
         DateTime due;
@@ -495,15 +645,16 @@ VALUES(?,?,?,?,?,?,?,?,?,1);", p.Title.Trim(), p.AmountCents, p.Recurrence.ToStr
                 key = due.ToString("yyyy-MM");
                 break;
             case ExpenseRecurrence.Annual:
-                key = basis.Year.ToString();
-                due = SafeDate(basis.Year, p.DueMonth ?? 1, p.DueDay ?? 1);
+                (key, due) = PlanDates.AnnualPeriod(p.DueDate, p.DueMonth, p.DueDay, basis);
                 break;
             default:
                 key = "once";
                 due = p.DueDate?.Date ?? basis.Date;
                 break;
         }
-        var paid = Convert.ToInt64(db.ExecuteScalar(@"SELECT COALESCE(SUM(amount_cents),0) FROM transactions
+        var paid = paidByPeriod != null && paidByPeriod.TryGetValue((p.Id, key), out var cachedPaid)
+            ? cachedPaid
+            : Convert.ToInt64(db.ExecuteScalar(@"SELECT COALESCE(SUM(amount_cents),0) FROM transactions
 WHERE type='Expense' AND planned_expense_id=? AND COALESCE(plan_period,'')=? AND (? IS NULL OR id<>?);", p.Id, key, excludeTransactionId, excludeTransactionId) ?? 0L);
         return new ExpenseOccurrenceOption
         {
@@ -515,31 +666,108 @@ WHERE type='Expense' AND planned_expense_id=? AND COALESCE(plan_period,'')=? AND
             PaidCents = paid
         };
     }
+
+    private static bool IsExpenseOccurrenceExpired(PlannedExpense plan, ExpenseOccurrenceOption occurrence, DateTime referenceDate)
+    {
+        if (!plan.ExpireUnspentAtMonthEnd) return false;
+        var currentMonthStart = new DateTime(referenceDate.Year, referenceDate.Month, 1);
+        var occurrenceMonthEnd = new DateTime(occurrence.DueDate.Year, occurrence.DueDate.Month,
+            DateTime.DaysInMonth(occurrence.DueDate.Year, occurrence.DueDate.Month));
+        return occurrenceMonthEnd < currentMonthStart;
+    }
+
+    public bool IsOneTimeExpensePlanComplete(long planId)
+    {
+        using var db = Open();
+        var row = db.Query("SELECT * FROM planned_expenses WHERE id=?;", planId).FirstOrDefault();
+        if (row == null) return false;
+        var plan = ReadPlannedExpense(row);
+        if (!plan.Active || plan.Recurrence != ExpenseRecurrence.OneTime) return false;
+        var occurrence = MakeOccurrence(db, plan, plan.DueDate ?? DateTime.Today);
+        return occurrence.PaidCents >= occurrence.AmountCents;
+    }
     #endregion
 
     #region Planned incomes
     public List<PlannedIncome> GetPlannedIncomes(bool activeOnly = false)
     {
         using var db = Open();
-        var sql = @"SELECT p.*, COALESCE(c.name,'') client_name,
+        var sql = @"SELECT p.*, COALESCE(c.name,'') client_name, COALESCE(c.return_percent,0) return_percent,
 COALESCE((SELECT SUM(t.amount_cents) FROM transactions t WHERE t.planned_income_id=p.id AND t.type IN ('Income','ClientIncome')),0) paid_cents
-FROM planned_incomes p LEFT JOIN clients c ON c.id=p.client_id" + (activeOnly ? " WHERE p.active=1" : "") + " ORDER BY p.active DESC,p.due_date,p.title;";
-        return db.Query(sql).Select(ReadPlannedIncome).ToList();
+FROM planned_incomes p LEFT JOIN clients c ON c.id=p.client_id" + (activeOnly ? " WHERE p.active=1" : "") + " ORDER BY p.active DESC,p.title;";
+        var plans = db.Query(sql).Select(ReadPlannedIncome).ToList();
+        foreach (var plan in plans)
+        {
+            // For a repeating plan, the table's Received/Remaining columns refer to
+            // the current occurrence. Old one-time plans continue to use their entire history.
+            if (plan.Recurrence != ExpenseRecurrence.OneTime)
+                plan.PaidCents = MakeIncomeOccurrence(db, plan, DateTime.Today).PaidCents;
+        }
+        return plans;
+    }
+
+    public List<IncomeOccurrenceOption> GetIncomeOptionsForDate(DateTime date)
+    {
+        using var db = Open();
+        return db.Query("SELECT * FROM planned_incomes WHERE active=1 ORDER BY title;")
+            .Select(ReadPlannedIncome)
+            .Select(p => MakeIncomeOccurrence(db, p, date.Date)).ToList();
     }
 
     public void SavePlannedIncome(PlannedIncome p)
     {
         if (string.IsNullOrWhiteSpace(p.Title)) throw new ArgumentException("Укажите название ожидаемого поступления.");
         if (p.AmountCents <= 0) throw new ArgumentException("Сумма должна быть больше нуля.");
+        if (p.Recurrence == ExpenseRecurrence.Monthly && (p.DueDay is null or < 1 or > 31)) throw new ArgumentException("Для ежемесячного поступления укажите день месяца от 1 до 31.");
+        if ((p.Recurrence is ExpenseRecurrence.Quarterly or ExpenseRecurrence.EveryNMonths) && p.DueDate == default) throw new ArgumentException("Для периодического поступления укажите дату первого поступления.");
+        if (p.Recurrence == ExpenseRecurrence.EveryNMonths && (p.IntervalMonths < 1 || p.IntervalMonths > 120)) throw new ArgumentException("Интервал повторения должен быть от 1 до 120 месяцев.");
+        if (p.Recurrence == ExpenseRecurrence.Annual && ((p.DueMonth is null or < 1 or > 12) || (p.DueDay is null or < 1 or > 31))) throw new ArgumentException("Для ежегодного поступления укажите месяц и день.");
+        if (p.Recurrence == ExpenseRecurrence.OneTime && p.DueDate == default) throw new ArgumentException("Для разового поступления укажите дату.");
         using var db = Open();
         if (p.CreatesReturnObligation && !p.ClientId.HasValue) throw new ArgumentException("Для поступления с обязательством возврата выберите клиента.");
         if (p.CreatesReturnObligation && p.ClientId.HasValue && !IsLoanClient(db, p.ClientId.Value)) throw new ArgumentException("Обязательство возврата можно включить только для клиента с установленной галкой «Займы».");
-        if (p.Id == 0)
-            db.ExecuteNonQuery("INSERT INTO planned_incomes(title,amount_cents,due_date,client_id,category,creates_return_obligation,comment,active) VALUES(?,?,?,?,?,?,?,1);",
-                p.Title.Trim(), p.AmountCents, p.DueDate.ToString("yyyy-MM-dd"), p.ClientId, p.Category.Trim(), p.CreatesReturnObligation, p.Comment.Trim());
-        else
-            db.ExecuteNonQuery("UPDATE planned_incomes SET title=?,amount_cents=?,due_date=?,client_id=?,category=?,creates_return_obligation=?,comment=?,active=? WHERE id=?;",
-                p.Title.Trim(), p.AmountCents, p.DueDate.ToString("yyyy-MM-dd"), p.ClientId, p.Category.Trim(), p.CreatesReturnObligation, p.Comment.Trim(), p.Active, p.Id);
+
+        db.BeginTransaction();
+        try
+        {
+            if (p.Id == 0)
+            {
+                db.ExecuteNonQuery(@"INSERT INTO planned_incomes(title,amount_cents,due_date,recurrence,due_month,due_day,interval_months,client_id,category,creates_return_obligation,comment,active)
+VALUES(?,?,?,?,?,?,?,?,?,?,?,1);",
+                    p.Title.Trim(), p.AmountCents, DateText(p.DueDate.Date), p.Recurrence.ToString(), p.DueMonth, p.DueDay, p.IntervalMonths,
+                    p.ClientId, p.Category.Trim(), p.CreatesReturnObligation, p.Comment.Trim());
+            }
+            else
+            {
+                var previous = db.Query("SELECT * FROM planned_incomes WHERE id=?;", p.Id).FirstOrDefault()
+                    ?? throw new ArgumentException("План поступления не найден.");
+                var old = ReadPlannedIncome(previous);
+                var scheduleChanged = old.Recurrence != p.Recurrence || old.DueDate.Date != p.DueDate.Date ||
+                                      old.DueMonth != p.DueMonth || old.DueDay != p.DueDay || old.IntervalMonths != p.IntervalMonths;
+                db.ExecuteNonQuery(@"UPDATE planned_incomes SET title=?,amount_cents=?,due_date=?,recurrence=?,due_month=?,due_day=?,interval_months=?,client_id=?,category=?,creates_return_obligation=?,comment=?,active=? WHERE id=?;",
+                    p.Title.Trim(), p.AmountCents, DateText(p.DueDate.Date), p.Recurrence.ToString(), p.DueMonth, p.DueDay, p.IntervalMonths,
+                    p.ClientId, p.Category.Trim(), p.CreatesReturnObligation, p.Comment.Trim(), p.Active, p.Id);
+
+                if (scheduleChanged)
+                {
+                    // An old one-time plan may be made recurring. Re-assign existing
+                    // linked receipts by their actual dates, without modifying amounts.
+                    var transactions = db.Query(@"SELECT id,occurred_at FROM transactions
+WHERE planned_income_id=? AND type IN ('Income','ClientIncome');", p.Id);
+                    foreach (var tx in transactions)
+                    {
+                        var key = IncomePeriodAndDue(p, ParseDate(S(tx, "occurred_at"))).Key;
+                        db.ExecuteNonQuery("UPDATE transactions SET plan_period=? WHERE id=?;", key, L(tx, "id"));
+                    }
+                }
+            }
+            db.Commit();
+        }
+        catch
+        {
+            db.Rollback();
+            throw;
+        }
     }
 
     public void SetPlannedIncomeActive(long id, bool active)
@@ -548,20 +776,92 @@ FROM planned_incomes p LEFT JOIN clients c ON c.id=p.client_id" + (activeOnly ? 
         db.ExecuteNonQuery("UPDATE planned_incomes SET active=? WHERE id=?;", active, id);
     }
 
-    private static PlannedIncome ReadPlannedIncome(Dictionary<string, object?> row) => new()
+    private static PlannedIncome ReadPlannedIncome(Dictionary<string, object?> row)
     {
-        Id = L(row, "id"),
-        Title = S(row, "title"),
-        AmountCents = L(row, "amount_cents"),
-        DueDate = ParseDate(S(row, "due_date")),
-        ClientId = LNullable(row.TryGetValue("client_id", out var ci) ? ci : null),
-        ClientName = S(row, "client_name"),
-        Category = S(row, "category"),
-        CreatesReturnObligation = L(row, "creates_return_obligation") != 0,
-        Active = L(row, "active") != 0,
-        Comment = S(row, "comment"),
-        PaidCents = L(row, "paid_cents")
-    };
+        if (!Enum.TryParse<ExpenseRecurrence>(S(row, "recurrence"), out var recurrence))
+            recurrence = ExpenseRecurrence.OneTime;
+        return new PlannedIncome
+        {
+            Id = L(row, "id"),
+            Title = S(row, "title"),
+            AmountCents = L(row, "amount_cents"),
+            Recurrence = recurrence,
+            DueDate = ParseDate(S(row, "due_date")),
+            DueMonth = INullable(row.TryGetValue("due_month", out var month) ? month : null),
+            DueDay = INullable(row.TryGetValue("due_day", out var day) ? day : null),
+            IntervalMonths = Math.Max(1, row.TryGetValue("interval_months", out var interval) && interval != null ? Convert.ToInt32(interval) : 1),
+            ClientId = LNullable(row.TryGetValue("client_id", out var ci) ? ci : null),
+            ClientName = S(row, "client_name"),
+            ReturnPercent = D(row, "return_percent"),
+            CreatesReturnObligation = L(row, "creates_return_obligation") != 0,
+            Category = S(row, "category"),
+            Active = L(row, "active") != 0,
+            Comment = S(row, "comment"),
+            PaidCents = L(row, "paid_cents")
+        };
+    }
+
+    private static (string Key, DateTime Due) IncomePeriodAndDue(PlannedIncome p, DateTime basis)
+    {
+        basis = basis.Date;
+        return p.Recurrence switch
+        {
+            ExpenseRecurrence.Monthly => (basis.ToString("yyyy-MM"), SafeDate(basis.Year, basis.Month, p.DueDay ?? 1)),
+            ExpenseRecurrence.Quarterly => IncomeMonthlyCycle(p, basis, 3),
+            ExpenseRecurrence.EveryNMonths => IncomeMonthlyCycle(p, basis, p.IntervalMonths),
+            ExpenseRecurrence.Annual => PlanDates.AnnualPeriod(
+                p.DueDate == default ? null : p.DueDate, p.DueMonth, p.DueDay, basis),
+            _ => ("once", p.DueDate.Date)
+        };
+    }
+
+    private static (string Key, DateTime Due) IncomeMonthlyCycle(PlannedIncome p, DateTime basis, int months)
+    {
+        var due = RecurringDueDate(p.DueDate, basis, Math.Max(1, months));
+        return (due.ToString("yyyy-MM"), due);
+    }
+
+    private static IncomeOccurrenceOption MakeIncomeOccurrence(WinSqliteConnection db, PlannedIncome plan, DateTime date, long? excludeTransactionId = null,
+        IReadOnlyDictionary<(long PlanId, string PeriodKey), long>? paidByPeriod = null)
+    {
+        var (key, due) = IncomePeriodAndDue(plan, date);
+        // Legacy one-time receipts have NULL plan_period. Any linked receipt belongs
+        // to that single plan, regardless of when the bank transfer actually arrived.
+        var paid = paidByPeriod != null && paidByPeriod.TryGetValue((plan.Id, key), out var cachedPaid)
+            ? cachedPaid
+            : Convert.ToInt64(db.ExecuteScalar(@"SELECT COALESCE(SUM(amount_cents),0) FROM transactions
+WHERE planned_income_id=? AND type IN ('Income','ClientIncome') AND (?='once' OR plan_period=?)
+AND (? IS NULL OR id<>?);", plan.Id, key, key, excludeTransactionId, excludeTransactionId) ?? 0L);
+        return new IncomeOccurrenceOption
+        {
+            PlanId = plan.Id,
+            Title = plan.Title,
+            PeriodKey = key,
+            DueDate = due,
+            AmountCents = plan.AmountCents,
+            PaidCents = paid
+        };
+    }
+
+    private static string? GetIncomePeriodForTransaction(WinSqliteConnection db, long? planId, DateTime transactionDate)
+    {
+        if (!planId.HasValue) return null;
+        var row = db.Query("SELECT * FROM planned_incomes WHERE id=?;", planId.Value).FirstOrDefault()
+            ?? throw new ArgumentException("Ожидаемое поступление не найдено.");
+        var plan = ReadPlannedIncome(row);
+        return IncomePeriodAndDue(plan, transactionDate.Date).Key;
+    }
+
+    public bool IsOneTimeIncomePlanComplete(long planId)
+    {
+        using var db = Open();
+        var row = db.Query(@"SELECT p.*,COALESCE(c.name,'') client_name,COALESCE(c.return_percent,0) return_percent,
+COALESCE((SELECT SUM(t.amount_cents) FROM transactions t WHERE t.planned_income_id=p.id AND t.type IN ('Income','ClientIncome')),0) paid_cents
+FROM planned_incomes p LEFT JOIN clients c ON c.id=p.client_id WHERE p.id=?;", planId).FirstOrDefault();
+        if (row == null) return false;
+        var plan = ReadPlannedIncome(row);
+        return plan.Active && plan.Recurrence == ExpenseRecurrence.OneTime && plan.PaidCents >= plan.AmountCents;
+    }
     #endregion
 
     #region Transactions
@@ -576,15 +876,17 @@ FROM planned_incomes p LEFT JOIN clients c ON c.id=p.client_id" + (activeOnly ? 
         db.BeginTransaction();
         try
         {
-            ValidatePlannedIncomeAmount(db, plannedIncomeId, amountCents, null);
+            ValidatePlannedIncomeReference(db, plannedIncomeId);
+            var period = GetIncomePeriodForTransaction(db, plannedIncomeId, date);
             var kind = createsReturnObligation ? TransactionKind.ClientIncome : TransactionKind.Income;
-            db.ExecuteNonQuery(@"INSERT INTO transactions(occurred_at,type,account_id,to_account_id,amount_cents,client_id,planned_income_id,category,comment,created_at)
-VALUES(?,?,?,?,?,?,?,?,?,?);", DateText(date), kind.ToString(), accountId, null, amountCents, clientId, plannedIncomeId, category.Trim(), comment.Trim(), DateText(DateTime.Now));
+            db.ExecuteNonQuery(@"INSERT INTO transactions(occurred_at,type,account_id,to_account_id,amount_cents,client_id,planned_income_id,plan_period,category,comment,created_at)
+VALUES(?,?,?,?,?,?,?,?,?,?,?);", DateText(date), kind.ToString(), accountId, null, amountCents, clientId, plannedIncomeId, period, category.Trim(), comment.Trim(), DateText(DateTime.Now));
             var txId = db.LastInsertRowId;
 
             if (createsReturnObligation)
                 CreateOrReplaceClientInflow(db, txId, clientId!.Value, date, amountCents, overrideReturnDueDate, null);
 
+            RebuildCreditCardDueDatesForAccounts(db, accountId);
             db.Commit();
         }
         catch
@@ -594,23 +896,36 @@ VALUES(?,?,?,?,?,?,?,?,?,?);", DateText(date), kind.ToString(), accountId, null,
         }
     }
 
-    public void AddExpense(DateTime date, long accountId, long amountCents, string category, string comment, long? plannedExpenseId)
+    public void AddExpense(DateTime date, long accountId, long amountCents, string category, string comment, long? plannedExpenseId,
+        DateTime? creditCardDueDate = null)
     {
         if (amountCents <= 0) throw new ArgumentException("Сумма должна быть больше нуля.");
         using var db = Open();
-        string? period = null;
-        if (plannedExpenseId.HasValue)
+        db.BeginTransaction();
+        try
         {
-            var row = db.Query("SELECT * FROM planned_expenses WHERE id=? AND active=1;", plannedExpenseId.Value).FirstOrDefault()
-                ?? throw new ArgumentException("Плановый расход не найден или архивирован.");
-            var p = ReadPlannedExpense(row);
-            var occurrence = MakeOccurrence(db, p, date);
-            period = occurrence.PeriodKey;
-            if (amountCents > occurrence.RemainingCents)
-                throw new ArgumentException($"Сумма превышает остаток планового расхода ({Money.Format(occurrence.RemainingCents)}).");
+            string? period = null;
+            if (plannedExpenseId.HasValue)
+            {
+                var row = db.Query("SELECT * FROM planned_expenses WHERE id=? AND active=1;", plannedExpenseId.Value).FirstOrDefault()
+                    ?? throw new ArgumentException("Плановый расход не найден или архивирован.");
+                var p = ReadPlannedExpense(row);
+                var occurrence = MakeOccurrence(db, p, date);
+                period = occurrence.PeriodKey;
+                // Record the whole actual amount, even when it exceeds this period's plan.
+            }
+            var cardDue = ResolveCreditCardExpenseDueDate(db, accountId, date, amountCents, creditCardDueDate);
+            db.ExecuteNonQuery(@"INSERT INTO transactions(occurred_at,type,account_id,amount_cents,planned_expense_id,plan_period,credit_card_due_date,category,comment,created_at)
+VALUES(?,?,?,?,?,?,?,?,?,?);", DateText(date), TransactionKind.Expense.ToString(), accountId, amountCents, plannedExpenseId, period,
+                cardDue?.ToString("yyyy-MM-dd"), category.Trim(), comment.Trim(), DateText(DateTime.Now));
+            RebuildCreditCardDueDatesForAccounts(db, accountId);
+            db.Commit();
         }
-        db.ExecuteNonQuery(@"INSERT INTO transactions(occurred_at,type,account_id,amount_cents,planned_expense_id,plan_period,category,comment,created_at)
-VALUES(?,?,?,?,?,?,?,?,?);", DateText(date), TransactionKind.Expense.ToString(), accountId, amountCents, plannedExpenseId, period, category.Trim(), comment.Trim(), DateText(DateTime.Now));
+        catch
+        {
+            db.Rollback();
+            throw;
+        }
     }
 
     public void AddClientReturn(DateTime date, long accountId, long clientId, long clientInflowId, long amountCents, string comment)
@@ -620,8 +935,10 @@ VALUES(?,?,?,?,?,?,?,?,?);", DateText(date), TransactionKind.Expense.ToString(),
         var inflow = GetClientInflowOptions(db, clientId).FirstOrDefault(x => x.Id == clientInflowId)
             ?? throw new ArgumentException("Выбранное обязательство клиента не найдено.");
         if (amountCents > inflow.RemainingCents) throw new ArgumentException($"Сумма возврата превышает остаток ({Money.Format(inflow.RemainingCents)}).");
+        EnsureAdjustmentDoesNotCreateUnscheduledCardDebt(db, accountId, -amountCents);
         db.ExecuteNonQuery(@"INSERT INTO transactions(occurred_at,type,account_id,amount_cents,client_id,client_inflow_id,comment,created_at)
 VALUES(?,?,?,?,?,?,?,?);", DateText(date), TransactionKind.ClientReturn.ToString(), accountId, amountCents, clientId, clientInflowId, comment.Trim(), DateText(DateTime.Now));
+        RebuildCreditCardDueDatesForAccounts(db, accountId);
     }
 
     public void AddTransfer(DateTime date, long fromAccountId, long toAccountId, long amountCents, string comment)
@@ -629,16 +946,20 @@ VALUES(?,?,?,?,?,?,?,?);", DateText(date), TransactionKind.ClientReturn.ToString
         if (fromAccountId == toAccountId) throw new ArgumentException("Счёт отправления и счёт назначения должны отличаться.");
         if (amountCents <= 0) throw new ArgumentException("Сумма должна быть больше нуля.");
         using var db = Open();
+        EnsureTransferDoesNotCreateUnscheduledCardDebt(db, fromAccountId, amountCents);
         db.ExecuteNonQuery(@"INSERT INTO transactions(occurred_at,type,account_id,to_account_id,amount_cents,comment,created_at)
 VALUES(?,?,?,?,?,?,?);", DateText(date), TransactionKind.Transfer.ToString(), fromAccountId, toAccountId, amountCents, comment.Trim(), DateText(DateTime.Now));
+        RebuildCreditCardDueDatesForAccounts(db, fromAccountId, toAccountId);
     }
 
     public void AddAdjustment(DateTime date, long accountId, long signedAmountCents, string comment)
     {
         if (signedAmountCents == 0) throw new ArgumentException("Сумма корректировки не может быть нулевой.");
         using var db = Open();
+        EnsureAdjustmentDoesNotCreateUnscheduledCardDebt(db, accountId, signedAmountCents);
         db.ExecuteNonQuery(@"INSERT INTO transactions(occurred_at,type,account_id,amount_cents,comment,created_at)
 VALUES(?,?,?,?,?,?);", DateText(date), TransactionKind.Adjustment.ToString(), accountId, signedAmountCents, comment.Trim(), DateText(DateTime.Now));
+        RebuildCreditCardDueDatesForAccounts(db, accountId);
     }
 
     public TransactionEditData? GetTransactionForEdit(long id)
@@ -663,7 +984,8 @@ FROM transactions t LEFT JOIN client_inflows ci ON ci.transaction_id=t.id WHERE 
             PlanPeriod = S(row, "plan_period"),
             Category = S(row, "category"),
             Comment = S(row, "comment"),
-            OverrideReturnDueDate = ParseDateNullable(row.TryGetValue("override_due_date", out var od) ? od : null)
+            OverrideReturnDueDate = ParseDateNullable(row.TryGetValue("override_due_date", out var od) ? od : null),
+            CreditCardDueDate = ParseDateNullable(row.TryGetValue("credit_card_due_date", out var cdd) ? cdd : null)
         };
     }
 
@@ -678,7 +1000,8 @@ FROM transactions t LEFT JOIN client_inflows ci ON ci.transaction_id=t.id WHERE 
         db.BeginTransaction();
         try
         {
-            var old = db.Query("SELECT type FROM transactions WHERE id=?;", id).FirstOrDefault() ?? throw new ArgumentException("Операция не найдена.");
+            var old = db.Query("SELECT type,account_id FROM transactions WHERE id=?;", id).FirstOrDefault() ?? throw new ArgumentException("Операция не найдена.");
+            var oldAccountId = LNullable(old.TryGetValue("account_id", out var oldAccount) ? oldAccount : null);
             var oldIsObligation = S(old, "type") == TransactionKind.ClientIncome.ToString();
             var inflowIdObj = db.ExecuteScalar("SELECT id FROM client_inflows WHERE transaction_id=?;", id);
             var inflowId = inflowIdObj == null ? (long?)null : Convert.ToInt64(inflowIdObj);
@@ -690,11 +1013,12 @@ FROM transactions t LEFT JOIN client_inflows ci ON ci.transaction_id=t.id WHERE 
                 throw new InvalidOperationException("Нельзя убрать обязательство возврата у поступления, по которому уже есть возвраты. Сначала исправьте или удалите связанные возвраты.");
 
             if (createsReturnObligation && (!clientId.HasValue || !IsLoanClient(db, clientId.Value))) throw new ArgumentException("Возврат можно создать только для клиента с установленной галкой «Займы».");
-            ValidatePlannedIncomeAmount(db, plannedIncomeId, amountCents, id);
+            ValidatePlannedIncomeReference(db, plannedIncomeId);
+            var period = GetIncomePeriodForTransaction(db, plannedIncomeId, date);
             var kind = createsReturnObligation ? TransactionKind.ClientIncome : TransactionKind.Income;
             db.ExecuteNonQuery(@"UPDATE transactions SET occurred_at=?,type=?,account_id=?,to_account_id=NULL,amount_cents=?,client_id=?,client_inflow_id=NULL,
-planned_expense_id=NULL,planned_income_id=?,plan_period=NULL,category=?,comment=? WHERE id=?;",
-                DateText(date), kind.ToString(), accountId, amountCents, clientId, plannedIncomeId, category.Trim(), comment.Trim(), id);
+planned_expense_id=NULL,planned_income_id=?,plan_period=?,category=?,comment=? WHERE id=?;",
+                DateText(date), kind.ToString(), accountId, amountCents, clientId, plannedIncomeId, period, category.Trim(), comment.Trim(), id);
 
             if (!createsReturnObligation)
             {
@@ -709,6 +1033,7 @@ planned_expense_id=NULL,planned_income_id=?,plan_period=NULL,category=?,comment=
                 if (returned > 0)
                     db.ExecuteNonQuery("UPDATE transactions SET client_id=? WHERE type='ClientReturn' AND client_inflow_id=?;", clientId.Value, newInflowId);
             }
+            RebuildCreditCardDueDatesForAccounts(db, oldAccountId, accountId);
             db.Commit();
         }
         catch
@@ -718,38 +1043,55 @@ planned_expense_id=NULL,planned_income_id=?,plan_period=NULL,category=?,comment=
         }
     }
 
-    public void UpdateExpenseTransaction(long id, DateTime date, long accountId, long amountCents, string category, string comment, long? plannedExpenseId)
+    public void UpdateExpenseTransaction(long id, DateTime date, long accountId, long amountCents, string category, string comment,
+        long? plannedExpenseId, DateTime? creditCardDueDate = null)
     {
         if (amountCents <= 0) throw new ArgumentException("Сумма должна быть больше нуля.");
         using var db = Open();
-        string? period = null;
-        if (plannedExpenseId.HasValue)
+        db.BeginTransaction();
+        try
         {
-            var row = db.Query("SELECT * FROM planned_expenses WHERE id=?;", plannedExpenseId.Value).FirstOrDefault()
-                ?? throw new ArgumentException("Плановый расход не найден.");
-            var p = ReadPlannedExpense(row);
-            var occurrence = MakeOccurrence(db, p, date, id);
-            period = occurrence.PeriodKey;
-            if (amountCents > occurrence.RemainingCents)
-                throw new ArgumentException($"Сумма превышает доступный остаток планового расхода ({Money.Format(occurrence.RemainingCents)}).");
+            var old = db.Query("SELECT account_id FROM transactions WHERE id=? AND type='Expense';", id).FirstOrDefault()
+                ?? throw new ArgumentException("Операция расхода не найдена.");
+            var oldAccountId = LNullable(old.TryGetValue("account_id", out var oldAccount) ? oldAccount : null);
+            string? period = null;
+            if (plannedExpenseId.HasValue)
+            {
+                var row = db.Query("SELECT * FROM planned_expenses WHERE id=?;", plannedExpenseId.Value).FirstOrDefault()
+                    ?? throw new ArgumentException("Плановый расход не найден.");
+                var p = ReadPlannedExpense(row);
+                var occurrence = MakeOccurrence(db, p, date, id);
+                period = occurrence.PeriodKey;
+            }
+            var cardDue = ResolveCreditCardExpenseDueDate(db, accountId, date, amountCents, creditCardDueDate, id);
+            db.ExecuteNonQuery(@"UPDATE transactions SET occurred_at=?,account_id=?,to_account_id=NULL,amount_cents=?,client_id=NULL,client_inflow_id=NULL,
+planned_expense_id=?,planned_income_id=NULL,plan_period=?,credit_card_due_date=?,category=?,comment=? WHERE id=? AND type='Expense';",
+                DateText(date), accountId, amountCents, plannedExpenseId, period, cardDue?.ToString("yyyy-MM-dd"), category.Trim(), comment.Trim(), id);
+            RebuildCreditCardDueDatesForAccounts(db, oldAccountId, accountId);
+            db.Commit();
         }
-        db.ExecuteNonQuery(@"UPDATE transactions SET occurred_at=?,account_id=?,to_account_id=NULL,amount_cents=?,client_id=NULL,client_inflow_id=NULL,
-planned_expense_id=?,planned_income_id=NULL,plan_period=?,category=?,comment=? WHERE id=? AND type='Expense';",
-            DateText(date), accountId, amountCents, plannedExpenseId, period, category.Trim(), comment.Trim(), id);
+        catch
+        {
+            db.Rollback();
+            throw;
+        }
     }
 
     public void UpdateClientReturnTransaction(long id, DateTime date, long accountId, long amountCents, string comment)
     {
         if (amountCents <= 0) throw new ArgumentException("Сумма должна быть больше нуля.");
         using var db = Open();
-        var row = db.Query("SELECT client_inflow_id FROM transactions WHERE id=? AND type='ClientReturn';", id).FirstOrDefault()
+        var row = db.Query("SELECT client_inflow_id,account_id FROM transactions WHERE id=? AND type='ClientReturn';", id).FirstOrDefault()
             ?? throw new ArgumentException("Операция возврата не найдена.");
         var inflowId = LNullable(row.TryGetValue("client_inflow_id", out var ci) ? ci : null) ?? throw new InvalidOperationException("У возврата нет связанного обязательства.");
         var total = Convert.ToInt64(db.ExecuteScalar("SELECT return_total_cents FROM client_inflows WHERE id=?;", inflowId) ?? 0L);
         var otherReturned = Convert.ToInt64(db.ExecuteScalar("SELECT COALESCE(SUM(amount_cents),0) FROM transactions WHERE type='ClientReturn' AND client_inflow_id=? AND id<>?;", inflowId, id) ?? 0L);
         var available = Math.Max(0, total - otherReturned);
         if (amountCents > available) throw new ArgumentException($"Сумма возврата превышает доступный остаток ({Money.Format(available)}).");
+        var oldAccountId = LNullable(row.TryGetValue("account_id", out var oldAccount) ? oldAccount : null);
+        EnsureAdjustmentDoesNotCreateUnscheduledCardDebt(db, accountId, -amountCents, id);
         db.ExecuteNonQuery("UPDATE transactions SET occurred_at=?,account_id=?,amount_cents=?,comment=? WHERE id=?;", DateText(date), accountId, amountCents, comment.Trim(), id);
+        RebuildCreditCardDueDatesForAccounts(db, oldAccountId, accountId);
     }
 
     public void UpdateTransferTransaction(long id, DateTime date, long fromAccountId, long toAccountId, long amountCents, string comment)
@@ -757,16 +1099,47 @@ planned_expense_id=?,planned_income_id=NULL,plan_period=?,category=?,comment=? W
         if (fromAccountId == toAccountId) throw new ArgumentException("Счёт отправления и счёт назначения должны отличаться.");
         if (amountCents <= 0) throw new ArgumentException("Сумма должна быть больше нуля.");
         using var db = Open();
+        var old = db.Query("SELECT account_id,to_account_id FROM transactions WHERE id=? AND type='Transfer';", id).FirstOrDefault()
+            ?? throw new ArgumentException("Операция перевода не найдена.");
+        var oldFrom = LNullable(old.TryGetValue("account_id", out var oa) ? oa : null);
+        var oldTo = LNullable(old.TryGetValue("to_account_id", out var ot) ? ot : null);
+        EnsureTransferDoesNotCreateUnscheduledCardDebt(db, fromAccountId, amountCents, id);
         db.ExecuteNonQuery("UPDATE transactions SET occurred_at=?,account_id=?,to_account_id=?,amount_cents=?,comment=? WHERE id=? AND type='Transfer';",
             DateText(date), fromAccountId, toAccountId, amountCents, comment.Trim(), id);
+        RebuildCreditCardDueDatesForAccounts(db, oldFrom, oldTo, fromAccountId, toAccountId);
     }
 
     public void UpdateAdjustmentTransaction(long id, DateTime date, long accountId, long signedAmountCents, string comment)
     {
         if (signedAmountCents == 0) throw new ArgumentException("Сумма корректировки не может быть нулевой.");
         using var db = Open();
+        var old = db.Query("SELECT account_id FROM transactions WHERE id=? AND type='Adjustment';", id).FirstOrDefault()
+            ?? throw new ArgumentException("Операция корректировки не найдена.");
+        var oldAccountId = LNullable(old.TryGetValue("account_id", out var oa) ? oa : null);
+        EnsureAdjustmentDoesNotCreateUnscheduledCardDebt(db, accountId, signedAmountCents, id);
         db.ExecuteNonQuery("UPDATE transactions SET occurred_at=?,account_id=?,amount_cents=?,comment=? WHERE id=? AND type='Adjustment';",
             DateText(date), accountId, signedAmountCents, comment.Trim(), id);
+        RebuildCreditCardDueDatesForAccounts(db, oldAccountId, accountId);
+    }
+
+    private static void EnsureAdjustmentDoesNotCreateUnscheduledCardDebt(WinSqliteConnection db, long accountId, long signedAmountCents, long? excludeTransactionId = null)
+    {
+        if (signedAmountCents >= 0) return;
+        var row = db.Query("SELECT initial_balance_cents,is_credit_card,credit_card_due_date FROM accounts WHERE id=?;", accountId).FirstOrDefault();
+        if (row == null || L(row, "is_credit_card") == 0) return;
+        var balance = GetAccountBalance(db, accountId, L(row, "initial_balance_cents"), excludeTransactionId);
+        if (balance + signedAmountCents < 0 && !ParseDateNullable(row.TryGetValue("credit_card_due_date", out var due) ? due : null).HasValue)
+            throw new ArgumentException("Корректировка создаёт задолженность по кредитке без срока погашения. Укажите срок в свойствах счёта или оформите покупку операцией «Расход».");
+    }
+
+    private static void EnsureTransferDoesNotCreateUnscheduledCardDebt(WinSqliteConnection db, long fromAccountId, long amountCents, long? excludeTransactionId = null)
+    {
+        var row = db.Query("SELECT initial_balance_cents,is_credit_card,credit_card_due_date FROM accounts WHERE id=?;", fromAccountId).FirstOrDefault();
+        if (row == null || L(row, "is_credit_card") == 0) return;
+        var balance = GetAccountBalance(db, fromAccountId, L(row, "initial_balance_cents"), excludeTransactionId);
+        var due = ParseDateNullable(row.TryGetValue("credit_card_due_date", out var dd) ? dd : null);
+        if (balance - amountCents < 0 && !due.HasValue)
+            throw new ArgumentException("Перевод с кредитной карты не может создавать задолженность без даты погашения. Для покупок по кредитке используйте операцию «Расход», где можно указать беспроцентный период.");
     }
 
     private static long CreateOrReplaceClientInflow(WinSqliteConnection db, long transactionId, long clientId, DateTime date, long amountCents,
@@ -825,11 +1198,13 @@ VALUES(?,?,?,?,?);", inflowId, i + 1, pct, due.ToString("yyyy-MM-dd"), part);
         return inflowId;
     }
 
-    private static void ValidatePlannedIncomeAmount(WinSqliteConnection db, long? plannedIncomeId, long amountCents, long? excludeTransactionId)
+    private static void ValidatePlannedIncomeReference(WinSqliteConnection db, long? plannedIncomeId)
     {
         if (!plannedIncomeId.HasValue) return;
-        var rem = PlannedIncomeRemaining(db, plannedIncomeId.Value, excludeTransactionId);
-        if (amountCents > rem) throw new ArgumentException($"Сумма превышает доступный остаток ожидаемого поступления ({Money.Format(rem)}).");
+        // A plan is an estimate, not an upper limit on the actual receipt.
+        // Still validate the reference instead of silently losing the plan link.
+        if (db.ExecuteScalar("SELECT id FROM planned_incomes WHERE id=?;", plannedIncomeId.Value) == null)
+            throw new ArgumentException("Ожидаемое поступление не найдено.");
     }
 
     public List<ClientInflowOption> GetClientInflowOptions(long clientId)
@@ -858,12 +1233,23 @@ FROM client_inflows ci JOIN clients c ON c.id=ci.client_id JOIN transactions t O
 
     private static List<ClientInflowOption> GetClientInflowOptions(WinSqliteConnection db, long clientId)
     {
-        var rows = db.Query(@"SELECT ci.id, c.name client_name, t.occurred_at, ci.principal_cents, ci.return_total_cents,
-COALESCE((SELECT SUM(r.amount_cents) FROM transactions r WHERE r.type='ClientReturn' AND r.client_inflow_id=ci.id),0) returned_cents
+        // Repayments can happen months after the original income. Do not filter by
+        // the current calendar month, the repayment date, or the due-date schedule:
+        // the only criterion is a positive outstanding balance for this client.
+        var rows = db.Query(@"SELECT ci.id, c.name client_name, t.occurred_at,
+    ci.principal_cents, ci.return_total_cents,
+    COALESCE(paid.returned_cents, 0) returned_cents
 FROM client_inflows ci
 JOIN clients c ON c.id=ci.client_id
 JOIN transactions t ON t.id=ci.transaction_id
-WHERE ci.client_id=? ORDER BY t.occurred_at,ci.id;", clientId);
+LEFT JOIN (
+    SELECT client_inflow_id, SUM(amount_cents) returned_cents
+    FROM transactions WHERE type='ClientReturn' AND client_inflow_id IS NOT NULL
+    GROUP BY client_inflow_id
+) paid ON paid.client_inflow_id=ci.id
+WHERE ci.client_id=? AND t.type='ClientIncome'
+  AND ci.return_total_cents > COALESCE(paid.returned_cents, 0)
+ORDER BY t.occurred_at, ci.id;", clientId);
         return rows.Select(r => new ClientInflowOption
         {
             Id = L(r, "id"),
@@ -872,7 +1258,7 @@ WHERE ci.client_id=? ORDER BY t.occurred_at,ci.id;", clientId);
             PrincipalCents = L(r, "principal_cents"),
             ReturnTotalCents = L(r, "return_total_cents"),
             ReturnedCents = L(r, "returned_cents")
-        }).Where(x => x.RemainingCents > 0).ToList();
+        }).ToList();
     }
 
     public List<TransactionListRow> GetTransactions(int limit = 5000)
@@ -964,7 +1350,11 @@ COALESCE(ci.id,0) own_inflow_id,COALESCE(ci.return_total_cents,0) own_return_tot
 COALESCE((SELECT SUM(r.amount_cents) FROM transactions r WHERE r.type='ClientReturn' AND r.client_inflow_id=ci.id),0) own_returned,
 COALESCE(src.occurred_at,'') source_date,COALESCE(src.amount_cents,0) source_amount,
 COALESCE(linkci.return_total_cents,0) source_return_total,
-COALESCE((SELECT SUM(r.amount_cents) FROM transactions r WHERE r.type='ClientReturn' AND r.client_inflow_id=linkci.id),0) source_returned
+COALESCE((SELECT SUM(r.amount_cents) FROM transactions r WHERE r.type='ClientReturn' AND r.client_inflow_id=linkci.id),0) source_returned,
+COALESCE(ci.transaction_id,linkci.transaction_id) loan_transaction_id,
+COALESCE(ci.override_due_date,linkci.override_due_date,
+    (SELECT MAX(s.due_date) FROM client_inflow_schedule s
+     WHERE s.client_inflow_id=COALESCE(ci.id,linkci.id))) return_due_date
 FROM transactions t
 LEFT JOIN accounts a ON a.id=t.account_id
 LEFT JOIN clients c ON c.id=t.client_id
@@ -995,11 +1385,14 @@ ORDER BY t.occurred_at,t.id;", fromDate.ToString("yyyy-MM-dd"), toDate.ToString(
             var info = "";
             var returnOperations = "";
             var loanStatus = LoanSettlementStatus.None;
+            // Profit is shown once on the source loan, not repeated on each return transaction.
+            long? profitCents = null;
 
             if (kind == TransactionKind.ClientIncome && L(r, "own_inflow_id") > 0)
             {
                 var inflowId = L(r, "own_inflow_id");
                 var returnTotal = L(r, "own_return_total");
+                profitCents = amount - returnTotal;
                 var returned = L(r, "own_returned");
                 var remaining = Math.Max(0, returnTotal - returned);
                 var returns = db.Query("SELECT occurred_at,amount_cents FROM transactions WHERE type='ClientReturn' AND client_inflow_id=? ORDER BY occurred_at,id;", inflowId);
@@ -1026,10 +1419,13 @@ ORDER BY t.occurred_at,t.id;", fromDate.ToString("yyyy-MM-dd"), toDate.ToString(
             result.Add(new HistoryOperationRow
             {
                 Id = L(r, "id"),
+                LoanTransactionId = LNullable(r["loan_transaction_id"]),
+                ReturnDueDate = ParseDateNullable(r["return_due_date"]),
                 Date = ParseDate(S(r, "occurred_at")),
                 Type = UiText.TransactionType(kind),
                 Client = S(r, "client_name"),
                 AmountCents = amount,
+                ProfitCents = profitCents,
                 IncomeCents = kind == TransactionKind.ClientIncome ? amount : 0,
                 OutflowCents = kind == TransactionKind.ClientReturn ? amount : 0,
                 Account = S(r, "account_name"),
@@ -1054,7 +1450,7 @@ ORDER BY t.occurred_at,t.id;", fromDate.ToString("yyyy-MM-dd"), toDate.ToString(
     public void DeleteTransaction(long id)
     {
         using var db = Open();
-        var row = db.Query("SELECT id,type FROM transactions WHERE id=?;", id).FirstOrDefault()
+        var row = db.Query("SELECT id,type,account_id,to_account_id FROM transactions WHERE id=?;", id).FirstOrDefault()
             ?? throw new ArgumentException("Операция не найдена.");
         var type = S(row, "type");
         if (type == TransactionKind.ClientIncome.ToString())
@@ -1066,17 +1462,12 @@ ORDER BY t.occurred_at,t.id;", fromDate.ToString("yyyy-MM-dd"), toDate.ToString(
                 if (returns > 0) throw new InvalidOperationException("Нельзя удалить поступление клиента, пока существуют связанные возвраты. Сначала удалите возвраты.");
             }
         }
+        var accountId = LNullable(row.TryGetValue("account_id", out var a) ? a : null);
+        var toAccountId = LNullable(row.TryGetValue("to_account_id", out var ta) ? ta : null);
         db.ExecuteNonQuery("DELETE FROM transactions WHERE id=?;", id);
+        RebuildCreditCardDueDatesForAccounts(db, accountId, toAccountId);
     }
 
-    private static long PlannedIncomeRemaining(WinSqliteConnection db, long id, long? excludeTransactionId = null)
-    {
-        var row = db.Query(@"SELECT p.amount_cents,
-COALESCE((SELECT SUM(t.amount_cents) FROM transactions t WHERE t.planned_income_id=p.id AND t.type IN ('Income','ClientIncome') AND (? IS NULL OR t.id<>?)),0) paid
-FROM planned_incomes p WHERE p.id=?;", excludeTransactionId, excludeTransactionId, id).FirstOrDefault()
-            ?? throw new ArgumentException("Ожидаемое поступление не найдено.");
-        return Math.Max(0, L(row, "amount_cents") - L(row, "paid"));
-    }
     #endregion
 
     #region Dashboard
@@ -1086,25 +1477,46 @@ FROM planned_incomes p WHERE p.id=?;", excludeTransactionId, excludeTransactionI
         var today = DateTime.Today;
         var startMonth = new DateTime(today.Year, today.Month, 1);
         var endMonth = new DateTime(today.Year, today.Month, DateTime.DaysInMonth(today.Year, today.Month));
-        var accounts = db.Query("SELECT id,name,initial_balance_cents FROM accounts ORDER BY name;");
+        var yearEnd = new DateTime(today.Year, 12, 31);
+
+        var accounts = db.Query("SELECT id,name,initial_balance_cents,is_credit_card,credit_card_due_date FROM accounts ORDER BY name;");
         var accountDetails = accounts.Select(a => new DashboardAccountDetail
         {
             Name = S(a, "name"),
-            BalanceCents = GetAccountBalance(db, L(a, "id"), L(a, "initial_balance_cents"))
+            BalanceCents = GetAccountBalance(db, L(a, "id"), L(a, "initial_balance_cents")),
+            IsCreditCard = L(a, "is_credit_card") != 0,
+            CreditCardDueDate = ParseDateNullable(a.TryGetValue("credit_card_due_date", out var cd) ? cd : null)
         }).ToList();
-        var totalBalance = accountDetails.Sum(a => a.BalanceCents);
+
+        // A negative credit-card balance is a liability, not cash. Exclude only its
+        // negative part from the cash total; the debt is included below as a mandatory payment.
+        var totalBalance = accountDetails.Sum(a => a.IsCreditCard ? Math.Max(0, a.BalanceCents) : a.BalanceCents);
+        var creditCardDetails = accountDetails
+            .Where(a => a.IsCreditCard && a.BalanceCents < 0)
+            .Select(a => new DashboardPaymentDetail
+            {
+                Name = a.Name,
+                DueDate = a.CreditCardDueDate ?? today,
+                RemainingCents = -a.BalanceCents,
+                IsCreditCard = true,
+                MissingDueDate = !a.CreditCardDueDate.HasValue
+            }).ToList();
+        var creditCardDebt = creditCardDetails.Sum(x => x.RemainingCents);
 
         var openLoanDetails = GetOpenLoanDetails(db);
         var toReturn = openLoanDetails.Sum(x => x.RemainingCents);
 
         var expenseOccurrences = GetReservedExpenseOccurrences(db, today);
-        var payments = expenseOccurrences.Where(x => x.Plan.Mandatory).Sum(x => x.Option.RemainingCents);
+        var planMandatoryPayments = expenseOccurrences.Where(x => x.Plan.Mandatory).Sum(x => x.Option.RemainingCents);
+        var creditCardDebtInYear = creditCardDetails.Where(x => x.DueDate.Date <= yearEnd).Sum(x => x.RemainingCents);
+        var payments = planMandatoryPayments + creditCardDebtInYear;
         var monthMandatoryOccurrences = expenseOccurrences
             .Where(x => x.Plan.Mandatory && x.Option.DueDate.Year == today.Year && x.Option.DueDate.Month == today.Month)
             .OrderBy(x => x.Option.DueDate)
             .ThenBy(x => x.Plan.Title)
             .ToList();
-        var monthMandatoryPayments = monthMandatoryOccurrences.Sum(x => x.Option.RemainingCents);
+        var monthMandatoryPayments = monthMandatoryOccurrences.Sum(x => x.Option.RemainingCents) +
+            creditCardDetails.Where(x => x.DueDate.Year == today.Year && x.DueDate.Month == today.Month).Sum(x => x.RemainingCents);
         var optionalPaymentOccurrences = expenseOccurrences
             .Where(x => !x.Plan.Mandatory && x.Option.DueDate.Year == today.Year)
             .OrderBy(x => x.Option.DueDate)
@@ -1122,6 +1534,17 @@ FROM planned_incomes p WHERE p.id=?;", excludeTransactionId, excludeTransactionI
 
         var obligations = new List<ObligationRow>();
         obligations.AddRange(clientObligations);
+        foreach (var card in creditCardDetails)
+        {
+            obligations.Add(new ObligationRow
+            {
+                Kind = "Кредитка",
+                Name = card.MissingDueDate ? card.Name + " — указать срок погашения" : card.Name,
+                DueDate = card.DueDate,
+                RemainingCents = card.RemainingCents,
+                Mandatory = true
+            });
+        }
         foreach (var e in expenseOccurrences.Where(x => x.Option.RemainingCents > 0))
         {
             var inMonth = e.Option.DueDate.Year == today.Year && e.Option.DueDate.Month == today.Month;
@@ -1139,15 +1562,42 @@ FROM planned_incomes p WHERE p.id=?;", excludeTransactionId, excludeTransactionI
         obligations = obligations.Where(x => x.RemainingCents > 0).OrderBy(x => x.DueDate).ThenBy(x => x.Name).Take(30).ToList();
 
         var dueClientByMonthEnd = clientObligations.Where(x => x.DueDate <= endMonth).Sum(x => x.RemainingCents);
-        var dueMandatoryExpensesByMonthEnd = expenseOccurrences
+        var dueCardByMonthEnd = creditCardDetails.Where(x => x.DueDate.Date <= endMonth).Sum(x => x.RemainingCents);
+        var dueMandatoryPlansByMonthEnd = expenseOccurrences
             .Where(x => x.Plan.Mandatory && x.Option.DueDate <= endMonth)
             .Sum(x => x.Option.RemainingCents);
+        var dueMandatoryExpensesByMonthEnd = dueMandatoryPlansByMonthEnd + dueCardByMonthEnd;
         var dueOptionalExpensesByMonthEnd = expenseOccurrences
             .Where(x => !x.Plan.Mandatory && x.Option.DueDate <= endMonth)
             .Sum(x => x.Option.RemainingCents);
         var incomeByMonthEnd = expected.Where(x => x.DueDate <= endMonth).Sum(x => x.NetRemainingCents);
         var forecast = totalBalance + incomeByMonthEnd - dueClientByMonthEnd - dueMandatoryExpensesByMonthEnd - dueOptionalExpensesByMonthEnd;
+
+        var nextMonthEnd = startMonth.AddMonths(2).AddDays(-1);
+        var nextIncome = expected.Where(x => x.DueDate.Date <= nextMonthEnd).Sum(x => x.NetRemainingCents);
+        var nextClientReturns = clientObligations.Where(x => x.DueDate.Date <= nextMonthEnd).Sum(x => x.RemainingCents);
+        var nextExpenses = GetForecastExpensesThroughNextMonth(db, today, nextMonthEnd);
+        nextExpenses += creditCardDetails.Where(x => x.DueDate.Date <= nextMonthEnd).Sum(x => x.RemainingCents);
+        // Current cash excludes credit-card debt; the debt is deducted once at its payment date.
+        var nextForecast = totalBalance + nextIncome - nextClientReturns - nextExpenses;
         var previousMonthIncome = GetPreviousMonthIncome(db, today);
+
+        var mandatoryDetails = expenseOccurrences.Where(x => x.Plan.Mandatory && x.Option.DueDate.Date <= yearEnd)
+            .OrderBy(x => x.Option.DueDate).ThenBy(x => x.Plan.Title)
+            .Select(x => new DashboardPaymentDetail
+            {
+                Name = x.Plan.Title,
+                DueDate = x.Option.DueDate,
+                RemainingCents = x.Option.RemainingCents
+            }).ToList();
+        mandatoryDetails.AddRange(creditCardDetails.Where(x => x.DueDate.Date <= yearEnd));
+        var monthMandatoryDetails = monthMandatoryOccurrences.Select(x => new DashboardPaymentDetail
+        {
+            Name = x.Plan.Title,
+            DueDate = x.Option.DueDate,
+            RemainingCents = x.Option.RemainingCents
+        }).ToList();
+        monthMandatoryDetails.AddRange(creditCardDetails.Where(x => x.DueDate.Year == today.Year && x.DueDate.Month == today.Month));
 
         return new DashboardData
         {
@@ -1164,20 +1614,15 @@ FROM planned_incomes p WHERE p.id=?;", excludeTransactionId, excludeTransactionI
             ForecastMandatoryExpensesCents = dueMandatoryExpensesByMonthEnd,
             ForecastOptionalExpensesCents = dueOptionalExpensesByMonthEnd,
             ForecastEndOfMonthCents = forecast,
+            ForecastEndOfNextMonthCents = nextForecast,
+            ForecastNextExpectedIncomeCents = nextIncome,
+            ForecastNextClientReturnsCents = nextClientReturns,
+            ForecastNextExpensesCents = nextExpenses,
+            CreditCardDebtCents = creditCardDebt,
             PreviousMonthIncomeCents = previousMonthIncome,
             AccountDetails = accountDetails,
-            MandatoryPaymentDetails = expenseOccurrences.Where(x => x.Plan.Mandatory).OrderBy(x => x.Option.DueDate).ThenBy(x => x.Plan.Title).Select(x => new DashboardPaymentDetail
-            {
-                Name = x.Plan.Title,
-                DueDate = x.Option.DueDate,
-                RemainingCents = x.Option.RemainingCents
-            }).ToList(),
-            MonthMandatoryPaymentDetails = monthMandatoryOccurrences.Select(x => new DashboardPaymentDetail
-            {
-                Name = x.Plan.Title,
-                DueDate = x.Option.DueDate,
-                RemainingCents = x.Option.RemainingCents
-            }).ToList(),
+            MandatoryPaymentDetails = mandatoryDetails,
+            MonthMandatoryPaymentDetails = monthMandatoryDetails,
             OptionalPaymentDetails = optionalPaymentOccurrences.Select(x => new DashboardPaymentDetail
             {
                 Name = x.Plan.Title,
@@ -1191,6 +1636,318 @@ FROM planned_incomes p WHERE p.id=?;", excludeTransactionId, excludeTransactionI
             Obligations = obligations,
             ExpectedIncomes = expected.Take(30).ToList()
         };
+    }
+
+    public List<DashboardChartMonth> GetDashboardChartData(DashboardData dashboard, int monthsBack = 6, int monthsForward = 12)
+    {
+        using var db = Open();
+        var today = DateTime.Today;
+        var currentMonth = new DateTime(today.Year, today.Month, 1);
+        var firstMonth = currentMonth.AddMonths(-Math.Max(0, monthsBack));
+        var lastMonth = currentMonth.AddMonths(Math.Max(1, monthsForward));
+        var months = new List<DashboardChartMonth>();
+        var byMonth = new Dictionary<DateTime, DashboardChartMonth>();
+        for (var month = firstMonth; month <= lastMonth; month = month.AddMonths(1))
+        {
+            var item = new DashboardChartMonth { Month = month };
+            months.Add(item);
+            byMonth[month] = item;
+        }
+
+        void AddValue(string key, DateTime dueDate, long amountCents, string detail, bool moveOverdueToCurrent = true)
+        {
+            if (amountCents == 0) return;
+            var target = new DateTime(dueDate.Year, dueDate.Month, 1);
+            if (moveOverdueToCurrent && target < currentMonth) target = currentMonth;
+            if (!byMonth.TryGetValue(target, out var bucket)) return;
+            if (bucket.Values.TryGetValue(key, out var old))
+            {
+                old.AmountCents = checked(old.AmountCents + amountCents);
+                if (!string.IsNullOrWhiteSpace(detail))
+                    old.Details = string.IsNullOrWhiteSpace(old.Details) ? detail : old.Details + Environment.NewLine + detail;
+            }
+            else bucket.Set(key, amountCents, detail);
+        }
+
+        // Cache linked plan payments once. The chart evaluates many months; issuing a
+        // separate SUM query for every plan/month would make refreshes unnecessarily slow.
+        var expensePaidCache = db.Query(@"SELECT planned_expense_id,COALESCE(plan_period,'') period_key,SUM(amount_cents) paid
+FROM transactions WHERE type='Expense' AND planned_expense_id IS NOT NULL
+GROUP BY planned_expense_id,COALESCE(plan_period,'');")
+            .ToDictionary(x => (L(x, "planned_expense_id"), S(x, "period_key")), x => L(x, "paid"));
+        var incomePaidCache = db.Query(@"SELECT planned_income_id,COALESCE(plan_period,'') period_key,SUM(amount_cents) paid
+FROM transactions WHERE planned_income_id IS NOT NULL AND type IN ('Income','ClientIncome')
+GROUP BY planned_income_id,COALESCE(plan_period,'');")
+            .ToDictionary(x => (L(x, "planned_income_id"), S(x, "period_key")), x => L(x, "paid"));
+        var incomeTotals = db.Query(@"SELECT planned_income_id,SUM(amount_cents) paid
+FROM transactions WHERE planned_income_id IS NOT NULL AND type IN ('Income','ClientIncome')
+GROUP BY planned_income_id;");
+        foreach (var total in incomeTotals)
+            incomePaidCache[(L(total, "planned_income_id"), "once")] = L(total, "paid");
+
+        // Completed operations: ordinary income, expenses, issued loans and actual repayments.
+        var actualRows = db.Query(@"SELECT t.occurred_at,t.type,t.amount_cents,COALESCE(c.name,'') client_name,
+COALESCE(a.name,'') account_name,COALESCE(a.is_credit_card,0) account_is_credit_card,
+COALESCE(ta.name,'') to_account_name,COALESCE(ta.is_credit_card,0) to_is_credit_card,
+COALESCE(t.comment,'') comment
+FROM transactions t
+LEFT JOIN clients c ON c.id=t.client_id
+LEFT JOIN accounts a ON a.id=t.account_id
+LEFT JOIN accounts ta ON ta.id=t.to_account_id
+WHERE date(t.occurred_at)>=date(?) AND date(t.occurred_at)<=date(?)
+ORDER BY t.occurred_at,t.id;", firstMonth.ToString("yyyy-MM-dd"), lastMonth.AddMonths(1).AddDays(-1).ToString("yyyy-MM-dd"));
+        foreach (var row in actualRows)
+        {
+            var date = ParseDate(S(row, "occurred_at"));
+            var amount = L(row, "amount_cents");
+            var who = !string.IsNullOrWhiteSpace(S(row, "client_name")) ? S(row, "client_name") : S(row, "account_name");
+            var comment = S(row, "comment");
+            var detail = string.IsNullOrWhiteSpace(comment)
+                ? $"{who}: {Money.Format(amount)}"
+                : $"{who}: {Money.Format(amount)} · {comment}";
+            switch (S(row, "type"))
+            {
+                case "Income":
+                    if (L(row, "account_is_credit_card") != 0)
+                        AddValue("actualCardRepayments", date, amount, detail, moveOverdueToCurrent: false);
+                    else
+                        AddValue("actualNetIncome", date, amount, detail, moveOverdueToCurrent: false);
+                    break;
+                case "Expense":
+                    AddValue("actualExpenses", date, amount, detail, moveOverdueToCurrent: false);
+                    break;
+                case "ClientIncome":
+                    AddValue("actualLoans", date, amount, detail, moveOverdueToCurrent: false);
+                    break;
+                case "ClientReturn":
+                    AddValue("actualLoanReturns", date, amount, detail, moveOverdueToCurrent: false);
+                    break;
+                case "Transfer":
+                    if (L(row, "to_is_credit_card") != 0)
+                        AddValue("actualCardRepayments", date, amount,
+                            $"Погашение {S(row, "to_account_name")}: {Money.Format(amount)}", moveOverdueToCurrent: false);
+                    break;
+            }
+        }
+
+        // A loan becomes realized net income only in the month when its full return is completed.
+        var loans = db.Query(@"SELECT ci.id,ci.principal_cents,ci.return_total_cents,c.name client_name,t.occurred_at
+FROM client_inflows ci JOIN transactions t ON t.id=ci.transaction_id
+JOIN clients c ON c.id=ci.client_id ORDER BY t.occurred_at,ci.id;");
+        foreach (var loan in loans)
+        {
+            var inflowId = L(loan, "id");
+            var totalReturn = L(loan, "return_total_cents");
+            if (totalReturn <= 0) continue;
+            long returned = 0;
+            DateTime? closedAt = null;
+            var returns = db.Query("SELECT occurred_at,amount_cents FROM transactions WHERE type='ClientReturn' AND client_inflow_id=? ORDER BY occurred_at,id;", inflowId);
+            foreach (var ret in returns)
+            {
+                returned = checked(returned + L(ret, "amount_cents"));
+                if (returned >= totalReturn)
+                {
+                    closedAt = ParseDate(S(ret, "occurred_at"));
+                    break;
+                }
+            }
+            if (closedAt.HasValue)
+            {
+                var profit = L(loan, "principal_cents") - totalReturn;
+                AddValue("actualNetIncome", closedAt.Value, profit,
+                    $"Чистый результат займа {S(loan, "client_name")}: поступило {Money.Format(L(loan, "principal_cents"))}, возвращено {Money.Format(totalReturn)}",
+                    moveOverdueToCurrent: false);
+            }
+        }
+
+        // Expected repayments for already issued loans. Payments are applied to the saved
+        // schedule in order, so partial repayments leave only the unpaid part of each date.
+        var inflows = db.Query(@"SELECT ci.id,ci.principal_cents,ci.return_total_cents,c.name client_name,
+COALESCE((SELECT SUM(r.amount_cents) FROM transactions r WHERE r.type='ClientReturn' AND r.client_inflow_id=ci.id),0) returned_cents
+FROM client_inflows ci JOIN clients c ON c.id=ci.client_id;");
+        foreach (var inflow in inflows)
+        {
+            var inflowId = L(inflow, "id");
+            var paidLeft = L(inflow, "returned_cents");
+            var schedules = db.Query("SELECT due_date,amount_cents FROM client_inflow_schedule WHERE client_inflow_id=? ORDER BY part_order;", inflowId);
+            DateTime? finalUnpaidDueDate = null;
+            foreach (var schedule in schedules)
+            {
+                var part = L(schedule, "amount_cents");
+                var applied = Math.Min(part, Math.Max(0, paidLeft));
+                paidLeft -= applied;
+                var remaining = part - applied;
+                if (remaining <= 0) continue;
+                var due = ParseDate(S(schedule, "due_date"));
+                if (!finalUnpaidDueDate.HasValue || due > finalUnpaidDueDate.Value)
+                    finalUnpaidDueDate = due;
+                AddValue("expectedLoanReturns", due, remaining,
+                    $"{S(inflow, "client_name")}: возврат {Money.Format(remaining)} до {due:dd.MM.yyyy}");
+            }
+
+            // The full repayment amount is a cash outflow, not a loss of the same size.
+            // Show the loan's economic result (principal received minus total to return)
+            // separately, only in the month when the last unpaid installment is expected.
+            if (finalUnpaidDueDate.HasValue)
+            {
+                var principal = L(inflow, "principal_cents");
+                var totalReturn = L(inflow, "return_total_cents");
+                var netResult = checked(principal - totalReturn);
+                AddValue("expectedLoanNetResult", finalUnpaidDueDate.Value, netResult,
+                    $"{S(inflow, "client_name")}: чистый результат {Money.Format(netResult)}.\nПолучено {Money.Format(principal)}, вернуть {Money.Format(totalReturn)}.");
+            }
+        }
+
+        // Active expense plans: evaluate one occurrence for each calendar month.
+        var expensePlans = db.Query("SELECT * FROM planned_expenses WHERE active=1 ORDER BY title;").Select(ReadPlannedExpense).ToList();
+        foreach (var plan in expensePlans)
+        {
+            foreach (var month in months)
+            {
+                var monthEnd = month.Month.AddMonths(1).AddDays(-1);
+                var occurrence = MakeOccurrence(db, plan, monthEnd, paidByPeriod: expensePaidCache);
+                if (occurrence.DueDate.Year != month.Month.Year || occurrence.DueDate.Month != month.Month.Month) continue;
+                if (IsExpenseOccurrenceExpired(plan, occurrence, today) || occurrence.RemainingCents <= 0) continue;
+                var key = plan.Mandatory ? "mandatoryPlannedExpenses" : "optionalPlannedExpenses";
+                AddValue(key, occurrence.DueDate, occurrence.RemainingCents,
+                    $"{plan.Title} · срок {occurrence.DueDate:dd.MM.yyyy}: {Money.Format(occurrence.RemainingCents)}");
+            }
+        }
+
+        // Active expected income plans. Normal income is net as-is. A planned loan is
+        // represented by its principal and a separately estimated return schedule.
+        var incomePlans = db.Query(@"SELECT p.*,COALESCE(c.name,'') client_name,COALESCE(c.return_percent,0) return_percent
+FROM planned_incomes p LEFT JOIN clients c ON c.id=p.client_id WHERE p.active=1 ORDER BY p.title;")
+            .Select(ReadPlannedIncome).ToList();
+        var holidays = LoadHolidaySet(db);
+        foreach (var plan in incomePlans)
+        {
+            foreach (var month in months)
+            {
+                var monthEnd = month.Month.AddMonths(1).AddDays(-1);
+                var occurrence = MakeIncomeOccurrence(db, plan, monthEnd, paidByPeriod: incomePaidCache);
+                if (occurrence.DueDate.Year != month.Month.Year || occurrence.DueDate.Month != month.Month.Month || occurrence.RemainingCents <= 0) continue;
+                var gross = occurrence.RemainingCents;
+                if (!plan.CreatesReturnObligation)
+                {
+                    AddValue("expectedIncome", occurrence.DueDate, gross,
+                        $"{plan.Title}: {Money.Format(gross)}" + (string.IsNullOrWhiteSpace(plan.ClientName) ? "" : $" · {plan.ClientName}"));
+                    continue;
+                }
+
+                AddValue("expectedLoans", occurrence.DueDate, gross,
+                    $"{plan.Title} · {plan.ClientName}: планируемый займ {Money.Format(gross)}");
+                var returnTotal = Money.ToCents(Money.FromCents(gross) * (1m + plan.ReturnPercent / 100m));
+                var rules = plan.ClientId.HasValue
+                    ? db.Query("SELECT percentage,workdays FROM client_return_rules WHERE client_id=? ORDER BY part_order;", plan.ClientId.Value)
+                    : new List<Dictionary<string, object?>>();
+                DateTime finalPlannedReturnDueDate = occurrence.DueDate;
+                if (rules.Count == 0)
+                {
+                    AddValue("expectedLoanReturns", occurrence.DueDate, returnTotal,
+                        $"План {plan.Title}: возврат {Money.Format(returnTotal)}");
+                }
+                else
+                {
+                    long allocated = 0;
+                    for (var i = 0; i < rules.Count; i++)
+                    {
+                        var percentage = D(rules[i], "percentage");
+                        var workdays = (int)L(rules[i], "workdays");
+                        var part = i == rules.Count - 1
+                            ? returnTotal - allocated
+                            : Money.ToCents(Money.FromCents(returnTotal) * percentage / 100m);
+                        allocated = checked(allocated + part);
+                        var due = AddWorkingDays(occurrence.DueDate, workdays, holidays);
+                        if (due > finalPlannedReturnDueDate)
+                            finalPlannedReturnDueDate = due;
+                        AddValue("expectedLoanReturns", due, part,
+                            $"План {plan.Title}: возврат {Money.Format(part)} до {due:dd.MM.yyyy}");
+                    }
+                }
+                var plannedNetResult = checked(gross - returnTotal);
+                AddValue("expectedLoanNetResult", finalPlannedReturnDueDate, plannedNetResult,
+                    $"План {plan.Title}: чистый результат {Money.Format(plannedNetResult)}.\nПоступит {Money.Format(gross)}, вернуть {Money.Format(returnTotal)}.");
+            }
+        }
+
+        // Current credit-card debts are mandatory payments on their locked due dates.
+        var cardAccounts = db.Query("SELECT id,name,initial_balance_cents,credit_card_due_date FROM accounts WHERE is_credit_card=1;");
+        foreach (var account in cardAccounts)
+        {
+            var balance = GetAccountBalance(db, L(account, "id"), L(account, "initial_balance_cents"));
+            if (balance >= 0) continue;
+            var due = ParseDateNullable(account.TryGetValue("credit_card_due_date", out var d) ? d : null) ?? today;
+            AddValue("creditCardDebt", due, -balance,
+                $"{S(account, "name")} · {(d == null ? "срок не задан" : $"оплатить до {due:dd.MM.yyyy}")}: {Money.Format(-balance)}");
+        }
+
+        // Projected cash balance uses the same dashboard forecasts for the current and
+        // next month. Point tooltips keep their breakdown on short, meaningful lines.
+        // Repayment of a loan's principal is an outflow of cash, not a loss of the
+        // same amount: the principal was already included in an earlier balance.
+        var nextMonth = currentMonth.AddMonths(1);
+        long projected = dashboard.ForecastEndOfNextMonthCents;
+        foreach (var month in months)
+        {
+            if (month.Month == currentMonth)
+            {
+                var netLoan = month.Values.TryGetValue("expectedLoanNetResult", out var currentLoanNet) ? currentLoanNet.AmountCents : 0;
+                month.Set("projectedBalance", dashboard.ForecastEndOfMonthCents,
+                    $"Текущий баланс: {Money.Format(dashboard.TotalBalanceCents)}.\n" +
+                    $"+ Ожидаемые чистые поступления: {Money.Format(dashboard.ForecastExpectedIncomeCents)}.\n" +
+                    $"− Возвраты по займам: {Money.Format(dashboard.ForecastClientReturnsCents)}.\n" +
+                    $"− Расходы и кредитка: {Money.Format(dashboard.ForecastMandatoryExpensesCents + dashboard.ForecastOptionalExpensesCents)}.\n" +
+                    $"Чистый результат закрываемых займов: {Money.Format(netLoan)}.\n" +
+                    "Выплата тела ранее полученного займа уже учтена в движении денег и не означает убыток на всю сумму.");
+            }
+            else if (month.Month == nextMonth)
+            {
+                var netLoan = month.Values.TryGetValue("expectedLoanNetResult", out var nextLoanNet) ? nextLoanNet.AmountCents : 0;
+                month.Set("projectedBalance", dashboard.ForecastEndOfNextMonthCents,
+                    $"Текущий баланс: {Money.Format(dashboard.TotalBalanceCents)}.\n" +
+                    $"+ Ожидаемые поступления до конца периода: {Money.Format(dashboard.ForecastNextExpectedIncomeCents)}.\n" +
+                    $"− Возвраты по займам: {Money.Format(dashboard.ForecastNextClientReturnsCents)}.\n" +
+                    $"− Расходы и кредитка: {Money.Format(dashboard.ForecastNextExpensesCents)}.\n" +
+                    $"Чистый результат закрываемых займов: {Money.Format(netLoan)}.\n" +
+                    "Выплата тела займа — денежный отток, а не убыток на всю сумму.");
+            }
+            else if (month.Month > nextMonth)
+            {
+                var normalIncome = month.Values.TryGetValue("expectedIncome", out var ei) ? ei.AmountCents : 0;
+                var loansPlanned = month.Values.TryGetValue("expectedLoans", out var el) ? el.AmountCents : 0;
+                var loanReturns = month.Values.TryGetValue("expectedLoanReturns", out var er) ? er.AmountCents : 0;
+                var mandatory = month.Values.TryGetValue("mandatoryPlannedExpenses", out var me) ? me.AmountCents : 0;
+                var optional = month.Values.TryGetValue("optionalPlannedExpenses", out var oe) ? oe.AmountCents : 0;
+                var card = month.Values.TryGetValue("creditCardDebt", out var cd) ? cd.AmountCents : 0;
+                var netLoan = month.Values.TryGetValue("expectedLoanNetResult", out var ln) ? ln.AmountCents : 0;
+                var previous = projected;
+                projected = checked(projected + normalIncome + loansPlanned - loanReturns - mandatory - optional - card);
+                month.Set("projectedBalance", projected,
+                    $"Остаток прошлого месяца: {Money.Format(previous)}.\n" +
+                    $"+ Ожидаемые доходы: {Money.Format(normalIncome)}.\n" +
+                    $"+ Получение новых займов: {Money.Format(loansPlanned)}.\n" +
+                    $"− Возвраты по займам: {Money.Format(loanReturns)}.\n" +
+                    $"− Плановые расходы: {Money.Format(mandatory + optional)}.\n" +
+                    $"− Погашение кредитки: {Money.Format(card)}.\n" +
+                    $"Чистый результат закрываемых займов: {Money.Format(netLoan)}.\n" +
+                    "Тело займа при возврате уменьшает деньги на счетах, но не является убытком на всю сумму.");
+            }
+        }
+
+        // Monthly flow series should have an explicit zero for months without activity.
+        // Otherwise the chart would connect two non-adjacent months and visually imply
+        // a continuous flow where there was actually no income/expense/repayment.
+        foreach (var month in months)
+        {
+            foreach (var series in DashboardChartControl.SeriesDefinitions)
+            {
+                if (series.Key == "projectedBalance") continue;
+                if (!month.Values.ContainsKey(series.Key)) month.Set(series.Key, 0, "Нет операций или планов за этот месяц.");
+            }
+        }
+
+        return months;
     }
 
     private static long GetPreviousMonthIncome(WinSqliteConnection db, DateTime today)
@@ -1248,65 +2005,105 @@ ORDER BY occurred_at,id;", inflowId);
 
     private static List<ExpenseOccurrenceWithPlan> GetReservedExpenseOccurrences(WinSqliteConnection db, DateTime today)
     {
-        var plans = db.Query("SELECT * FROM planned_expenses WHERE active=1 ORDER BY title;").Select(ReadPlannedExpense).ToList();
+        var plans = db.Query("SELECT * FROM planned_expenses WHERE active=1;").Select(ReadPlannedExpense);
+        var currentMonth = new DateTime(today.Year, today.Month, 1);
         var list = new List<ExpenseOccurrenceWithPlan>();
-        foreach (var p in plans)
+        foreach (var plan in plans)
         {
-            if (p.Recurrence == ExpenseRecurrence.Monthly)
+            if (plan.Recurrence == ExpenseRecurrence.Monthly)
             {
-                var o = MakeOccurrence(db, p, today);
-                if (o.RemainingCents > 0) list.Add(new ExpenseOccurrenceWithPlan { Plan = p, Option = o });
+                // Monthly expenses reserve only the current month; future months are not
+                // included in the annual free-balance metric.
+                var monthEnd = currentMonth.AddMonths(1).AddDays(-1);
+                var occurrence = MakeOccurrence(db, plan, monthEnd);
+                if (!IsExpenseOccurrenceExpired(plan, occurrence, today) && occurrence.RemainingCents > 0)
+                    list.Add(new ExpenseOccurrenceWithPlan { Plan = plan, Option = occurrence });
+                continue;
             }
-            else if (p.Recurrence is ExpenseRecurrence.Quarterly or ExpenseRecurrence.EveryNMonths)
+
+            // For quarterly, every-N-months, annual and one-time plans include overdue
+            // unpaid occurrences plus each scheduled occurrence through year end.
+            var seen = new HashSet<string>(StringComparer.Ordinal);
+            for (var month = currentMonth; month.Year == today.Year; month = month.AddMonths(1))
             {
-                var o = MakeOccurrence(db, p, today);
-                // Do not reserve occurrences whose first/current due date is in a future year.
-                if (o.DueDate.Year <= today.Year && o.RemainingCents > 0) list.Add(new ExpenseOccurrenceWithPlan { Plan = p, Option = o });
-            }
-            else if (p.Recurrence == ExpenseRecurrence.Annual)
-            {
-                var o = MakeOccurrence(db, p, today);
-                if (o.RemainingCents > 0) list.Add(new ExpenseOccurrenceWithPlan { Plan = p, Option = o });
-            }
-            else if (p.DueDate.HasValue && p.DueDate.Value.Year <= today.Year)
-            {
-                var o = MakeOccurrence(db, p, today);
-                if (o.RemainingCents > 0) list.Add(new ExpenseOccurrenceWithPlan { Plan = p, Option = o });
+                var monthEnd = month.AddMonths(1).AddDays(-1);
+                var occurrence = MakeOccurrence(db, plan, monthEnd);
+                var dueMonth = new DateTime(occurrence.DueDate.Year, occurrence.DueDate.Month, 1);
+                var isThisMonth = dueMonth == month;
+                var isOverdue = month == currentMonth && dueMonth < currentMonth;
+                if (!isThisMonth && !isOverdue) continue;
+                if (!seen.Add(occurrence.PeriodKey)) continue;
+                if (IsExpenseOccurrenceExpired(plan, occurrence, today) || occurrence.RemainingCents <= 0) continue;
+                list.Add(new ExpenseOccurrenceWithPlan { Plan = plan, Option = occurrence });
             }
         }
         return list;
     }
 
+    private static long GetForecastExpensesThroughNextMonth(WinSqliteConnection db, DateTime today, DateTime horizonEnd)
+    {
+        // Evaluate one occurrence at the end of each month. This catches quarterly and
+        // every-N-months payments whose due day is later than today's date.
+        var plans = db.Query("SELECT * FROM planned_expenses WHERE active=1;").Select(ReadPlannedExpense);
+        var currentMonthEnd = new DateTime(today.Year, today.Month, DateTime.DaysInMonth(today.Year, today.Month));
+        var nextMonthStart = new DateTime(today.Year, today.Month, 1).AddMonths(1);
+        var nextMonthEnd = nextMonthStart.AddMonths(1).AddDays(-1);
+        var seen = new HashSet<(long PlanId, string PeriodKey)>();
+        long remaining = 0;
+        foreach (var plan in plans)
+        {
+            foreach (var basis in new[] { currentMonthEnd, nextMonthEnd })
+            {
+                var occurrence = MakeOccurrence(db, plan, basis);
+                if (IsExpenseOccurrenceExpired(plan, occurrence, today)) continue;
+                if (occurrence.DueDate.Date > horizonEnd || occurrence.RemainingCents <= 0) continue;
+                if (!seen.Add((plan.Id, occurrence.PeriodKey))) continue;
+                remaining = checked(remaining + occurrence.RemainingCents);
+            }
+        }
+        return remaining;
+    }
+
     private static List<ExpectedIncomeRow> GetExpectedIncomeRows(WinSqliteConnection db)
     {
-        var rows = db.Query(@"SELECT p.id,p.title,p.amount_cents,p.due_date,p.creates_return_obligation,COALESCE(c.name,'') client_name,COALESCE(c.return_percent,0) return_percent,
-COALESCE((SELECT SUM(t.amount_cents) FROM transactions t WHERE t.planned_income_id=p.id AND t.type IN ('Income','ClientIncome')),0) paid
-FROM planned_incomes p LEFT JOIN clients c ON c.id=p.client_id WHERE p.active=1 ORDER BY p.due_date,p.title;");
+        var plans = db.Query(@"SELECT p.*,COALESCE(c.name,'') client_name,COALESCE(c.return_percent,0) return_percent
+FROM planned_incomes p LEFT JOIN clients c ON c.id=p.client_id
+WHERE p.active=1 ORDER BY p.due_date,p.title;").Select(ReadPlannedIncome);
         var result = new List<ExpectedIncomeRow>();
-        foreach (var r in rows)
+        var today = DateTime.Today;
+        var currentMonthEnd = new DateTime(today.Year, today.Month, DateTime.DaysInMonth(today.Year, today.Month));
+        var nextMonthStart = new DateTime(today.Year, today.Month, 1).AddMonths(1);
+        var nextMonthEnd = nextMonthStart.AddMonths(1).AddDays(-1);
+        foreach (var plan in plans)
         {
-            var gross = Math.Max(0, L(r, "amount_cents") - L(r, "paid"));
-            if (gross <= 0) continue;
-            var createsReturn = L(r, "creates_return_obligation") != 0;
-            var net = gross;
-            if (createsReturn)
+            var seen = new HashSet<string>();
+            // Evaluate current and next month to include future dates within each month.
+            // A one-time plan is considered once, even when its date is overdue.
+            foreach (var basis in plan.Recurrence == ExpenseRecurrence.OneTime
+                         ? new[] { today } : new[] { currentMonthEnd, nextMonthEnd })
             {
-                var percent = D(r, "return_percent");
-                var returnAmount = Money.ToCents(Money.FromCents(gross) * (1m + percent / 100m));
-                net = gross - returnAmount;
+                var occurrence = MakeIncomeOccurrence(db, plan, basis);
+                if (!seen.Add(occurrence.PeriodKey) || occurrence.RemainingCents <= 0) continue;
+                var gross = occurrence.RemainingCents;
+                var net = gross;
+                if (plan.CreatesReturnObligation)
+                {
+                    var returnAmount = Money.ToCents(Money.FromCents(gross) * (1m + plan.ReturnPercent / 100m));
+                    net = gross - returnAmount;
+                }
+                result.Add(new ExpectedIncomeRow
+                {
+                    PlanId = plan.Id,
+                    Name = plan.Title,
+                    Client = plan.ClientName,
+                    DueDate = occurrence.DueDate,
+                    GrossRemainingCents = gross,
+                    NetRemainingCents = net,
+                    CreatesReturnObligation = plan.CreatesReturnObligation
+                });
             }
-            result.Add(new ExpectedIncomeRow
-            {
-                PlanId = L(r, "id"),
-                Name = S(r, "title"),
-                Client = S(r, "client_name"),
-                DueDate = ParseDate(S(r, "due_date")),
-                GrossRemainingCents = gross,
-                NetRemainingCents = net,
-                CreatesReturnObligation = createsReturn
-            });
         }
-        return result.OrderBy(x => x.DueDate).ToList();
+        return result.OrderBy(x => x.DueDate).ThenBy(x => x.Name).ToList();
     }
 
     private static List<ObligationRow> GetClientObligations(WinSqliteConnection db)

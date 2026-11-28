@@ -34,6 +34,8 @@ internal sealed class Account
     public bool IsActive { get; set; }
     public bool IsDefaultIncome { get; set; }
     public bool IsDefaultExpense { get; set; }
+    public bool IsCreditCard { get; set; }
+    public DateTime? CreditCardDueDate { get; set; }
     public long CurrentBalanceCents { get; set; }
     public override string ToString() => Name;
 }
@@ -78,6 +80,9 @@ internal sealed class PlannedExpense
     public int IntervalMonths { get; set; } = 1;
     public string Category { get; set; } = "";
     public bool Mandatory { get; set; }
+    // If enabled, any unpaid remainder of the occurrence is cancelled when its
+    // calendar month ends instead of being shown later as an overdue obligation.
+    public bool ExpireUnspentAtMonthEnd { get; set; }
     public bool Active { get; set; }
     public override string ToString() => Title;
 }
@@ -87,16 +92,38 @@ internal sealed class PlannedIncome
     public long Id { get; set; }
     public string Title { get; set; } = "";
     public long AmountCents { get; set; }
+    // Older income plans are migrated as OneTime, preserving their original due date.
+    public ExpenseRecurrence Recurrence { get; set; } = ExpenseRecurrence.OneTime;
     public DateTime DueDate { get; set; }
+    public int? DueMonth { get; set; }
+    public int? DueDay { get; set; }
+    public int IntervalMonths { get; set; } = 1;
     public long? ClientId { get; set; }
     public string ClientName { get; set; } = "";
     public string Category { get; set; } = "";
     public bool CreatesReturnObligation { get; set; }
+    public decimal ReturnPercent { get; set; }
     public bool Active { get; set; }
     public string Comment { get; set; } = "";
     public long PaidCents { get; set; }
     public long RemainingCents => Math.Max(0, AmountCents - PaidCents);
+    // Planned net result after the entire expected return; a normal income retains its full amount.
+    public long ProfitCents => CreatesReturnObligation
+        ? AmountCents - Money.ToCents(Money.FromCents(AmountCents) * (1m + ReturnPercent / 100m))
+        : AmountCents;
     public override string ToString() => $"{Title} — {Money.Format(RemainingCents)}";
+}
+
+internal sealed class IncomeOccurrenceOption
+{
+    public long PlanId { get; set; }
+    public string Title { get; set; } = "";
+    public string PeriodKey { get; set; } = "";
+    public DateTime DueDate { get; set; }
+    public long AmountCents { get; set; }
+    public long PaidCents { get; set; }
+    public long RemainingCents => Math.Max(0, AmountCents - PaidCents);
+    public override string ToString() => $"{Title} · до {DueDate:dd.MM.yyyy} · осталось {Money.Format(RemainingCents)}";
 }
 
 internal sealed class ClientInflowOption
@@ -151,6 +178,8 @@ internal sealed class DashboardAccountDetail
 {
     public string Name { get; set; } = "";
     public long BalanceCents { get; set; }
+    public bool IsCreditCard { get; set; }
+    public DateTime? CreditCardDueDate { get; set; }
 }
 
 internal sealed class DashboardPaymentDetail
@@ -158,6 +187,8 @@ internal sealed class DashboardPaymentDetail
     public string Name { get; set; } = "";
     public DateTime DueDate { get; set; }
     public long RemainingCents { get; set; }
+    public bool IsCreditCard { get; set; }
+    public bool MissingDueDate { get; set; }
 }
 
 internal sealed class DashboardLoanDetail
@@ -185,6 +216,11 @@ internal sealed class DashboardData
     public long ForecastMandatoryExpensesCents { get; set; }
     public long ForecastOptionalExpensesCents { get; set; }
     public long ForecastEndOfMonthCents { get; set; }
+    public long ForecastEndOfNextMonthCents { get; set; }
+    public long ForecastNextExpectedIncomeCents { get; set; }
+    public long ForecastNextClientReturnsCents { get; set; }
+    public long ForecastNextExpensesCents { get; set; }
+    public long CreditCardDebtCents { get; set; }
     public long PreviousMonthIncomeCents { get; set; }
     public List<DashboardAccountDetail> AccountDetails { get; set; } = new();
     public List<DashboardPaymentDetail> MandatoryPaymentDetails { get; set; } = new();
@@ -220,10 +256,16 @@ internal enum LoanSettlementStatus
 internal sealed class HistoryOperationRow
 {
     public long Id { get; set; }
+    // A return row refers to its original loan transaction, not to its own Id.
+    public long? LoanTransactionId { get; set; }
+    // Final repayment date from the saved loan schedule (not today's client rules).
+    public DateTime? ReturnDueDate { get; set; }
     public DateTime Date { get; set; }
     public string Type { get; set; } = "";
     public string Client { get; set; } = "";
     public long AmountCents { get; set; }
+    // Profit belongs to the original loan; linked return operations have no independent profit.
+    public long? ProfitCents { get; set; }
     public long IncomeCents { get; set; }
     public long OutflowCents { get; set; }
     public string Account { get; set; } = "";
@@ -264,7 +306,31 @@ internal sealed class TransactionEditData
     public string Category { get; set; } = "";
     public string Comment { get; set; } = "";
     public DateTime? OverrideReturnDueDate { get; set; }
+    public DateTime? CreditCardDueDate { get; set; }
     public bool CreatesReturnObligation => Kind == TransactionKind.ClientIncome;
+}
+
+internal sealed class CreditCardCycleInfo
+{
+    public bool IsCreditCard { get; set; }
+    public long CurrentBalanceCents { get; set; }
+    public long BalanceWithoutTransactionCents { get; set; }
+    public DateTime? DueDate { get; set; }
+}
+
+internal sealed class DashboardChartValue
+{
+    public long AmountCents { get; set; }
+    public string Details { get; set; } = "";
+}
+
+internal sealed class DashboardChartMonth
+{
+    public DateTime Month { get; set; }
+    public Dictionary<string, DashboardChartValue> Values { get; } = new(StringComparer.Ordinal);
+
+    public void Set(string key, long amountCents, string details = "")
+        => Values[key] = new DashboardChartValue { AmountCents = amountCents, Details = details };
 }
 
 internal static class Money

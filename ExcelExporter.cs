@@ -53,7 +53,7 @@ internal sealed class ExcelExporter
     {
         var s = new SheetSpec("Сводка", new[] { "Показатель", "Сумма" });
         s.Add("Общий баланс", Cell.Money(d.TotalBalanceCents));
-        s.Add("Свободно по итогам", Cell.Money(d.FreeCents));
+        s.Add("Свободно по итогам года", Cell.Money(d.FreeCents));
         s.Add("К возврату клиентам", Cell.Money(d.ClientReturnCents));
         s.Add("Остаток обязательных платежей на текущий год", Cell.Money(d.PaymentsCents));
         s.Add("Остаток обязательных платежей на текущий месяц", Cell.Money(d.MonthMandatoryPaymentsCents));
@@ -93,7 +93,7 @@ internal sealed class ExcelExporter
 
     private static SheetSpec BuildExpenses(IEnumerable<PlannedExpense> rows)
     {
-        var s = new SheetSpec("План расходов", new[] { "ID", "Название", "Сумма", "Периодичность", "Срок", "Категория", "Обязательный", "Активен" });
+        var s = new SheetSpec("План расходов", new[] { "ID", "Название", "Сумма", "Периодичность", "Срок", "Категория", "Обязательный", "Не переносить остаток", "Активен" });
         foreach (var p in rows)
         {
             var due = p.Recurrence switch
@@ -101,19 +101,29 @@ internal sealed class ExcelExporter
                 ExpenseRecurrence.Monthly => $"{p.DueDay}-е число каждого месяца",
                 ExpenseRecurrence.Quarterly => $"с {p.DueDate:dd.MM.yyyy}, каждые 3 месяца",
                 ExpenseRecurrence.EveryNMonths => $"с {p.DueDate:dd.MM.yyyy}, каждые {p.IntervalMonths} месяцев",
-                ExpenseRecurrence.Annual => $"{p.DueDay.GetValueOrDefault():00}.{p.DueMonth.GetValueOrDefault():00} ежегодно",
+                ExpenseRecurrence.Annual => PlanDates.AnnualScheduleText(p.DueDate, p.DueMonth, p.DueDay),
                 _ => p.DueDate?.ToString("dd.MM.yyyy") ?? ""
             };
-            s.Add(p.Id, p.Title, Cell.Money(p.AmountCents), UiText.Recurrence(p.Recurrence), due, p.Category, p.Mandatory ? "Да" : "Нет", p.Active ? "Да" : "Нет");
+            s.Add(p.Id, p.Title, Cell.Money(p.AmountCents), UiText.Recurrence(p.Recurrence), due, p.Category, p.Mandatory ? "Да" : "Нет", p.ExpireUnspentAtMonthEnd ? "Да" : "Нет", p.Active ? "Да" : "Нет");
         }
         return s;
     }
 
     private static SheetSpec BuildIncomes(IEnumerable<PlannedIncome> rows)
     {
-        var s = new SheetSpec("План поступлений", new[] { "ID", "Название", "Сумма", "Получено", "Осталось", "Срок", "Клиент", "Возврат клиенту", "Категория", "Активен", "Комментарий" });
+        var s = new SheetSpec("План поступлений", new[] { "ID", "Название", "Сумма за период", "Получено за период", "Осталось за период", "Периодичность", "Срок", "Клиент", "Возврат клиенту", "Категория", "Активен", "Комментарий" });
         foreach (var p in rows)
-            s.Add(p.Id, p.Title, Cell.Money(p.AmountCents), Cell.Money(p.PaidCents), Cell.Money(p.RemainingCents), p.DueDate, p.ClientName, p.CreatesReturnObligation ? "Да" : "Нет", p.Category, p.Active ? "Да" : "Нет", p.Comment);
+        {
+            var due = p.Recurrence switch
+            {
+                ExpenseRecurrence.Monthly => $"{p.DueDay}-е число каждого месяца",
+                ExpenseRecurrence.Quarterly => $"с {p.DueDate:dd.MM.yyyy}, каждые 3 месяца",
+                ExpenseRecurrence.EveryNMonths => $"с {p.DueDate:dd.MM.yyyy}, каждые {p.IntervalMonths} месяцев",
+                ExpenseRecurrence.Annual => PlanDates.AnnualScheduleText(p.DueDate == default ? null : p.DueDate, p.DueMonth, p.DueDay),
+                _ => p.DueDate.ToString("dd.MM.yyyy")
+            };
+            s.Add(p.Id, p.Title, Cell.Money(p.AmountCents), Cell.Money(p.PaidCents), Cell.Money(p.RemainingCents), UiText.Recurrence(p.Recurrence), due, p.ClientName, p.CreatesReturnObligation ? "Да" : "Нет", p.Category, p.Active ? "Да" : "Нет", p.Comment);
+        }
         return s;
     }
 
